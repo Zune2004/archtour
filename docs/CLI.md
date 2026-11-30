@@ -120,16 +120,18 @@ Audit architectural violations across git commit history.
 
 ## audit-log
 
-Audit every change to the Archtour policy (exceptions, rules, baseline) from git history.
+Audit every change to the Archtour policy (exceptions, rules, baseline) from git history, and optionally include PR overrides from exported PR comments.
 
 | Option | What it does |
 |--------|--------------|
 | `<repoDir>` | Directory of the git repository (default: `.`) |
 | `--branch <ref>` | Branch or ref to walk (default: `HEAD`) |
-| `--since <date>` | Only commits on or after this committer date (ISO 8601 or YYYY-MM-DD) |
-| `--until <date>` | Only commits on or before this committer date (ISO 8601 or YYYY-MM-DD) |
-| `--max-commits <n>` | Maximum policy-changing commits to read, newest first, after `--since`/`--until` (default: 1000) |
+| `--since <date>` | Only commits and PR overrides on or after this date (ISO 8601 or YYYY-MM-DD) |
+| `--until <date>` | Only commits and PR overrides on or before this date (ISO 8601 or YYYY-MM-DD) |
+| `--max-commits <n>` | Maximum policy-changing commits to read, newest first, after `--since`/`--until` (default: 1000; does not limit `--pr-comments`) |
 | `--as-of <YYYY-MM-DD>` | Date used for exception expiry status (default: today UTC) |
+| `--pr-comments <file>` | Read PR override records from exported GitHub issue/PR comments JSON (single array, concatenated arrays, or `--slurp` array of arrays) |
+| `--bot-login <login>` | Bot login expected on PR guardrail comments (default: `github-actions[bot]`) |
 | `--json` | Output machine-readable JSON |
 | `--csv` | Output events as CSV (RFC 4180) |
 | `--out <file>` | Write the chosen output to a file instead of stdout |
@@ -198,7 +200,9 @@ RFC 4180 quoting. Cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed
 | `extends-changed` | extends list changed | `extends` | `true` if entry removed |
 | `baseline-raised` | Baseline count increased | `ruleId` | `true` |
 | `baseline-lowered` | Baseline count decreased | `ruleId` | `false` |
-| `parse-error` | File failed to parse | `""` | `null` |
+| `pr-override` | Soft finding overridden in a PR comment | `<ruleId> <entityId>` | `true` |
+| `pr-override-truncated` | The PR override record left some out (more than 50, or over 20,000 characters) | `""` | `null` |
+| `parse-error` | Policy file or bot PR override record failed to parse | `""` (or `<html_url>` for `pr-comments`) | `null` |
 
 ### Current Exceptions Status
 
@@ -213,7 +217,7 @@ Each exception has a `status` field:
 | Code | Meaning |
 |------|---------|
 | 0 | OK (even with weakened events) |
-| 3 | Not a git repo, unknown branch, bad date, `--json` with `--csv`, unknown option |
+| 3 | Not a git repo, unknown branch, bad date, missing/invalid `--pr-comments` file, `--json` with `--csv`, unknown option |
 
 ---
 

@@ -2,10 +2,15 @@
 // Reads the policy files of a repository from its first-parent git history and reports every
 // exception, rule, extends and baseline change with commit, date, author and reason.
 
+import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
 
 import { runGit } from "./history.mjs";
+
+const GUARDRAILS_MARKER = "<!-- archtour-guardrails -->";
+const DEFAULT_BOT_LOGIN = "github-actions[bot]";
+const MAX_RECORDED_OVERRIDES = 50;
 
 const POLICY_PATHS = [
   ".archtour/exceptions.yml",
@@ -433,6 +438,268 @@ function statusFor(expires, asOf) {
   return "active";
 }
 
+function withinDateRange(dateValue, since, until) {
+  const time = Date.parse(dateValue);
+  if (Number.isNaN(time)) return true;
+  if (since && time < since.time) return false;
+  if (until && time > until.time) return false;
+  return true;
+}
+
+function parsePrCommentsJson(text, fileLabel) {
+  const clean = String(text == null ? "" : text).replace(/^\uFEFF/, "").trim();
+  if (!clean) {
+    throw new AuditLogError(`--pr-comments file "${fileLabel}" is empty or not valid JSON`);
+  }
+
+  try {
+    const parsed = JSON.parse(clean);
+    if (!Array.isArray(parsed)) {
+      throw new AuditLogError(`--pr-comments file "${fileLabel}" top-level JSON must be an array`);
+    }
+    return parsed.every((item) => Array.isArray(item)) ? parsed.flat(1) : parsed;
+  } catch (err) {
+    if (err instanceof AuditLogError) throw err;
+  }
+
+  // `gh api --paginate` without `--slurp` writes consecutive JSON arrays (`[...][...]`).
+  const comments = [];
+  let pos = 0;
+  while (pos < clean.length) {
+    while (pos < clean.length && /\s/.test(clean[pos])) pos++;
+    if (pos >= clean.length) break;
+    if (clean[pos] !== "[") {
+      throw new AuditLogError(`--pr-comments file "${fileLabel}" top-level JSON must be an array`);
+    }
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = pos; i < clean.length; i++) {
+      const ch = clean[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "[") {
+        depth++;
+      } else if (ch === "]") {
+        depth--;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    if (end === -1) {
+      throw new AuditLogError(`--pr-comments file "${fileLabel}" contains invalid JSON`);
+    }
+    let chunk;
+    try {
+      chunk = JSON.parse(clean.slice(pos, end));
+    } catch (err) {
+      throw new AuditLogError(`--pr-comments file "${fileLabel}" contains invalid JSON: ${firstLine(err && err.message)}`);
+    }
+    if (!Array.isArray(chunk)) {
+      throw new AuditLogError(`--pr-comments file "${fileLabel}" top-level JSON must be an array`);
+    }
+    comments.push(...(chunk.every((item) => Array.isArray(item)) ? chunk.flat(1) : chunk));
+    pos = end;
+  }
+  return comments;
+}
+
+// Orchestrator (T-135 review): the real record is always the last line `check` writes, so the LAST record line wins;
+// text earlier in the report can never stand in for it.
+function extractOverrideRecordLine(body) {
+  for (const rawLine of body.split(/\r?\n/).reverse()) {
+    const trimmed = rawLine.trim();
+    if (!/^<!--\s*archtour-overrides\s+v1(?:\s|$)/.test(trimmed)) continue;
+    const closed = /^<!--\s*archtour-overrides\s+v1(?:\s+(.*?))?\s*-->$/.exec(trimmed);
+    if (!closed) return { error: "malformed archtour-overrides comment" };
+    return { payload: (closed[1] || "").trim() };
+  }
+  return null;
+}
+
+function decodeOverrideRecord(payload) {
+  if (!payload || !/^[A-Za-z0-9_-]+$/.test(payload)) {
+    return { error: "invalid base64url payload in PR override record" };
+  }
+  let jsonText;
+  try {
+    jsonText = Buffer.from(payload, "base64url").toString("utf8");
+  } catch (err) {
+    return { error: `failed to decode PR override record: ${firstLine(err && err.message)}` };
+  }
+  let doc;
+  try {
+    doc = JSON.parse(jsonText);
+  } catch (err) {
+    return { error: `failed to parse PR override JSON: ${firstLine(err && err.message).slice(0, 200)}` };
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    return { error: "PR override record must be a JSON object" };
+  }
+  if (doc.v !== 1) {
+    return { error: `unsupported PR override record version: ${doc.v}` };
+  }
+  if (!Array.isArray(doc.overrides)) {
+    return { error: 'PR override record "overrides" must be an array' };
+  }
+  if (doc.headSha !== undefined && doc.headSha !== null && typeof doc.headSha !== "string") {
+    return { error: 'PR override record "headSha" must be a string or null' };
+  }
+  if (doc.truncated !== undefined && (typeof doc.truncated !== "number" || !Number.isInteger(doc.truncated) || doc.truncated < 0)) {
+    return { error: 'PR override record "truncated" must be an integer' };
+  }
+  for (const entry of doc.overrides) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return { error: "PR override entry must be an object" };
+    }
+    if (typeof entry.ruleId !== "string" || typeof entry.overriddenBy !== "string" || typeof entry.timestamp !== "string") {
+      return { error: "PR override entry is missing required fields" };
+    }
+  }
+  return { value: doc };
+}
+
+function extractPrNumber(issueUrl) {
+  if (typeof issueUrl !== "string") return null;
+  const match = /(\d+)\D*$/.exec(issueUrl);
+  if (!match) return null;
+  const num = Number(match[1]);
+  return Number.isSafeInteger(num) ? num : null;
+}
+
+function readPrCommentEvents(prCommentsPath, botLogin) {
+  let raw;
+  try {
+    raw = fs.readFileSync(prCommentsPath, "utf8");
+  } catch (err) {
+    if (err && err.code === "EISDIR") {
+      throw new AuditLogError(`--pr-comments path is a directory, expected a file: ${prCommentsPath}`);
+    }
+    throw new AuditLogError(`cannot read --pr-comments file "${prCommentsPath}": ${firstLine(err && err.message)}`);
+  }
+
+  const comments = parsePrCommentsJson(raw, prCommentsPath);
+  const events = [];
+  const seenOverrides = new Set();
+
+  for (const comment of comments) {
+    if (!comment || typeof comment !== "object" || Array.isArray(comment)) continue;
+    if (comment.user?.type !== "Bot") continue;
+    if (comment.user?.login !== botLogin) continue;
+    if (typeof comment.body !== "string" || !comment.body.includes(GUARDRAILS_MARKER)) continue;
+
+    const found = extractOverrideRecordLine(comment.body);
+    if (!found) continue;
+
+    const prNum = extractPrNumber(comment.issue_url);
+    const subject = prNum !== null ? `PR #${prNum}` : "";
+    const commentUrl = typeof comment.html_url === "string" ? comment.html_url : "";
+    const commentDate = comment.updated_at || comment.created_at || "";
+
+    if (found.error) {
+      events.push(
+        makeEvent(
+          { date: commentDate, sha: "", author: botLogin, email: "", subject },
+          "parse-error",
+          "pr-comments",
+          commentUrl,
+          null,
+          undefined,
+          undefined,
+          found.error
+        )
+      );
+      continue;
+    }
+
+    const decoded = decodeOverrideRecord(found.payload);
+    if (decoded.error) {
+      events.push(
+        makeEvent(
+          { date: commentDate, sha: "", author: botLogin, email: "", subject },
+          "parse-error",
+          "pr-comments",
+          commentUrl,
+          null,
+          undefined,
+          undefined,
+          decoded.error
+        )
+      );
+      continue;
+    }
+
+    const record = decoded.value;
+    const recordHeadSha = record.headSha || "";
+    for (const entry of record.overrides) {
+      const commit = entry.sha || recordHeadSha || "";
+      const entityId = entry.entityId == null ? "" : String(entry.entityId);
+      const dedupKey = `${prNum ?? ""}\u0000${entry.ruleId}\u0000${entityId}\u0000${commit}`;
+      if (seenOverrides.has(dedupKey)) continue;
+      seenOverrides.add(dedupKey);
+
+      events.push(
+        makeEvent(
+          {
+            date: entry.timestamp,
+            sha: commit,
+            author: entry.overriddenBy,
+            email: "",
+            subject
+          },
+          "pr-override",
+          "",
+          `${entry.ruleId} ${entityId}`,
+          true,
+          undefined,
+          {
+            reason: entry.reason == null ? "" : String(entry.reason),
+            pr: prNum,
+            comment: commentUrl
+          }
+        )
+      );
+    }
+
+    if (typeof record.truncated === "number" && record.truncated > record.overrides.length) {
+      const fallbackDate = commentDate || record.overrides[0]?.timestamp || "";
+      events.push(
+        makeEvent(
+          {
+            date: fallbackDate,
+            sha: recordHeadSha,
+            author: botLogin,
+            email: "",
+            subject
+          },
+          "pr-override-truncated",
+          "",
+          "",
+          null,
+          undefined,
+          undefined,
+          `${record.truncated - record.overrides.length} more overrides not recorded`
+        )
+      );
+    }
+  }
+
+  return events;
+}
+
 export async function auditLog(repoDir = ".", opts = {}) {
   const dir = path.resolve(repoDir);
   const branch = opts.branch ? String(opts.branch) : "HEAD";
@@ -454,6 +721,21 @@ export async function auditLog(repoDir = ".", opts = {}) {
   }
   const asOf = opts.asOf != null ? parseAsOf(opts.asOf) : new Date().toISOString().slice(0, 10);
   if (!asOf) throw new AuditLogError(`invalid --as-of date: ${opts.asOf}`);
+
+  let prCommentsPath = null;
+  if (opts.prComments !== undefined) {
+    if (typeof opts.prComments !== "string" || !opts.prComments.trim()) {
+      throw new AuditLogError("--pr-comments requires a file path");
+    }
+    prCommentsPath = path.resolve(opts.prComments);
+  }
+  let botLogin = DEFAULT_BOT_LOGIN;
+  if (opts.botLogin !== undefined) {
+    if (typeof opts.botLogin !== "string" || !opts.botLogin.trim()) {
+      throw new AuditLogError("--bot-login requires a non-empty login");
+    }
+    botLogin = opts.botLogin;
+  }
 
   try {
     await runGit(dir, ["rev-parse", "--git-dir"]);
@@ -489,13 +771,9 @@ export async function auditLog(repoDir = ".", opts = {}) {
     throw new AuditLogError(`git log failed: ${firstLine(err && err.message)}`);
   }
 
-  const commits = parseLog(logOutput).filter((commit) => {
-    const time = Date.parse(commit.date);
-    if (Number.isNaN(time)) return true;
-    if (since && time < since.time) return false;
-    if (until && time > until.time) return false;
-    return true;
-  }).slice(0, maxCommits);
+  const commits = parseLog(logOutput)
+    .filter((commit) => withinDateRange(commit.date, since, until))
+    .slice(0, maxCommits);
 
   const contentCache = new Map();
   async function readAt(ref, filePath) {
@@ -557,6 +835,28 @@ export async function auditLog(repoDir = ".", opts = {}) {
           makeEvent(commit, change.kind, file, change.key, change.weakened, change.before, change.after)
         );
       }
+    }
+  }
+
+  if (prCommentsPath) {
+    const prEvents = readPrCommentEvents(prCommentsPath, botLogin).filter((event) =>
+      withinDateRange(event.date, since, until)
+    );
+    if (prEvents.length > 0) {
+      const prSet = new Set(prEvents);
+      events.push(...prEvents);
+      events.sort((a, b) => {
+        const ta = Date.parse(a.date);
+        const tb = Date.parse(b.date);
+        const validA = !Number.isNaN(ta);
+        const validB = !Number.isNaN(tb);
+        if (validA && validB && ta !== tb) return tb - ta;
+        if (validA !== validB) return validA ? -1 : 1;
+        const aIsPr = prSet.has(a);
+        const bIsPr = prSet.has(b);
+        if (aIsPr !== bIsPr) return aIsPr ? 1 : -1;
+        return 0;
+      });
     }
   }
 
@@ -633,9 +933,10 @@ export function formatAuditLogText(result) {
   } else {
     for (const event of result.events) {
       const marker = event.weakened === true ? " [WEAKENED]" : "";
-      const message = event.kind === "parse-error" ? ` (${event.message})` : "";
+      const message = event.message ? ` (${event.message})` : "";
+      const commitShort = event.commit ? event.commit.slice(0, 7) : "-";
       lines.push(
-        `${event.date} ${event.commit.slice(0, 7)} ${event.author} ${event.kind} ` +
+        `${event.date} ${commitShort} ${event.author} ${event.kind} ` +
           `${event.key || "-"} ${displayValue(event.before)} -> ${displayValue(event.after)}${marker}${message}`
       );
     }

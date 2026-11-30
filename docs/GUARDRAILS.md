@@ -847,7 +847,7 @@ When a pull request introduces an architectural change flagged at `soft` level (
    (`sha_too_short`): a prefix, even 12 characters, can be matched by a commit generated offline. The comment must be unedited (`updated_at` equals `created_at`).
 2. **Add Label**: The **same person** who posted the override comment adds the `archtour-override` label to the pull request. The `labeled` event starts the workflow run that applies the override (re-running an old job reuses the original event payload and does not see new labels). A PR opened before your workflow listened for `labeled` may need a push, or the label added a second time, before the first override run starts.
 3. **Automated Verification**: The action checks that the PR has the `archtour-override` label, verifies that the latest labeller on the PR timeline is the comment author, validates that the commenter holds repository write permission (`write`, `maintain`, `admin`) via the GitHub API, checks `--owner-teams` membership where possible, verifies that the approved `<sha>` matches the PR's current head commit, passes `--override-permission`, `--head-sha`, and `--override-sha` to the check CLI, and passes the check. Pushing a new commit updates the head SHA and automatically invalidates the override until re-approved.
-4. **Audit Trail**: The override reason, author, commit SHA, and timestamp are logged in the PR comment table and recorded in the JSON summary.
+4. **Audit Trail**: The override reason, author, commit SHA, and timestamp are logged in the PR comment table, recorded in the JSON summary, and embedded as a hidden machine-readable record (`<!-- archtour-overrides v1 ... -->`) in the Markdown report so `archtour audit-log --pr-comments` can read it back.
 5. **Hard Rules**: Findings at `hard` level (such as privileged containers or Docker socket mounts) can never be overridden in PRs.
 
 ### Release & Tag Gate Behavior
@@ -918,10 +918,12 @@ archtour audit-log --json --out policy-changes.json
 ### Options
 - `<repoDir>`: Directory of the git repository (defaults to `.`)
 - `--branch <ref>`: Branch or ref to walk (default: `HEAD`)
-- `--since <date>`: Only commits on or after this committer date (ISO 8601 or YYYY-MM-DD)
-- `--until <date>`: Only commits on or before this committer date (ISO 8601 or YYYY-MM-DD)
-- `--max-commits <n>`: Maximum policy-changing commits to read, newest first, after `--since`/`--until` (default: 1000)
+- `--since <date>`: Only commits and PR overrides on or after this date (ISO 8601 or YYYY-MM-DD)
+- `--until <date>`: Only commits and PR overrides on or before this date (ISO 8601 or YYYY-MM-DD)
+- `--max-commits <n>`: Maximum policy-changing commits to read, newest first, after `--since`/`--until` (default: 1000; does not limit `--pr-comments`)
 - `--as-of <YYYY-MM-DD>`: Date used for exception expiry status (default: today UTC)
+- `--pr-comments <file>`: Read PR override records from exported GitHub issue/PR comments JSON
+- `--bot-login <login>`: Bot login expected on PR guardrail comments (default: `github-actions[bot]`)
 - `--json`: Output machine-readable JSON
 - `--csv`: Output events as CSV (RFC 4180)
 - `--out <file>`: Write the chosen output to a file instead of stdout
@@ -965,6 +967,8 @@ Every event has:
 | `extends-changed` | an `extends` entry was removed | an `extends` entry was added | — |
 | `baseline-raised` | always | — | — |
 | `baseline-lowered` | — | always | — |
+| `pr-override` | always | — | — |
+| `pr-override-truncated` | — | — | always |
 | `parse-error` | — | — | always |
 
 ### Current Exceptions
@@ -974,9 +978,20 @@ At the end of the report, a table shows every exception in force at the branch t
 - `added` — `{commit, date, author}` of the newest event that added or last changed it (or `null` if older than the walked range)
 - `status` — `expired` (expires < `--as-of`), `expiring` (within 30 days inclusive), `active`, or `no-expiry`
 
-### PR Overrides Are Not Included
+### PR Overrides (`--pr-comments`)
 
-PR overrides from `/archtour override` comments are **not** in git history and therefore do not appear in this log. They are a later feature. The JSON output of the check command (`archtour check ... --json`) includes `overrides` for the current PR.
+When `archtour check` applies one or more overrides, its Markdown report ends with a hidden `<!-- archtour-overrides v1 ... -->` record (kept even when the report hits the 60,000-character comment cap; up to 50 overrides per comment and at most 20,000 characters, reasons cut to 500 characters; `"truncated"` is set to the total when some are left out). Because the Archtour Action updates a single sticky comment (`<!-- archtour-guardrails -->`) on every run, the comment on a merged PR holds the overrides of the run that let it merge.
+
+Export issue and PR comments offline with the GitHub CLI (GitHub's issue-comments endpoint includes PR comments):
+
+```bash
+gh api --paginate "repos/OWNER/REPO/issues/comments?since=2026-01-01T00:00:00Z" > comments.json
+archtour audit-log --pr-comments comments.json
+```
+
+In GitHub Actions, pass `env: GH_TOKEN: ${{ github.token }}` with `issues: read` or `pull-requests: read` permission. `audit-log` accepts a single JSON array, concatenated arrays from `gh api --paginate`, or an array of arrays from `gh api --paginate --slurp`. Only comments from a `Bot` matching `--bot-login` (default `github-actions[bot]`) whose body contains `<!-- archtour-guardrails -->` are decoded; user comments are ignored even if they copy the hidden record.
+
+**Trust limit**: The log shows what the bot comment recorded. Anyone who can run a workflow with write access in the repository can post a comment as `github-actions[bot]`, so protect workflow changes (for example, with `CODEOWNERS` on `.github/`).
 
 ### CI Example — Monthly Policy Change Artifact
 
@@ -988,6 +1003,10 @@ on:
     - cron: '0 0 1 * *'  # First day of every month
   workflow_dispatch:
 
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
   audit:
     runs-on: ubuntu-latest
@@ -995,8 +1014,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Export PR comments
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SINCE=$(date -u -d '30 days ago' '+%Y-%m-%dT%H:%M:%SZ')
+          gh api --paginate "repos/${{ github.repository }}/issues/comments?since=${SINCE}" > comments.json
       - name: Run policy audit log
-        run: npx --yes archtour audit-log --csv --out policy-changes.csv
+        run: npx --yes archtour audit-log --pr-comments comments.json --csv --out policy-changes.csv
       - name: Upload policy change log
         uses: actions/upload-artifact@v4
         with:
@@ -1005,7 +1030,7 @@ jobs:
           retention-days: 90
 ```
 
-This saves the CSV as a build artifact once a month, creating an auditable trail of every policy weakening or exception grant.
+This exports recent PR comments, merges any recorded PR overrides into the git policy audit log, and saves the CSV as a build artifact once a month.
 
 ---
 

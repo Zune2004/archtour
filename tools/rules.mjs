@@ -1747,6 +1747,25 @@ export function formatJobLogLines(findings) {
   return lines;
 }
 
+// Orchestrator (T-135 review): the record is bounded so the PR comment stays under GitHub's 65,536-character limit:
+// reasons are cut to 500 characters and overrides are dropped from the end until the line is at most 20,000 characters.
+const MAX_RECORD_LINE = 20000;
+
+function buildOverrideRecordLine(auditOverrides, headSha) {
+  if (!Array.isArray(auditOverrides) || auditOverrides.length === 0) return "";
+  const total = auditOverrides.length;
+  let kept = auditOverrides.slice(0, 50).map((o) =>
+    typeof o.reason === "string" && o.reason.length > 500 ? { ...o, reason: o.reason.slice(0, 500) } : o
+  );
+  for (;;) {
+    const payload = { v: 1, headSha: headSha ? String(headSha) : null, overrides: kept };
+    if (kept.length < total) payload.truncated = total;
+    const line = `<!-- archtour-overrides v1 ${Buffer.from(JSON.stringify(payload), "utf8").toString("base64url")} -->\n`;
+    if (line.length <= MAX_RECORD_LINE || kept.length <= 1) return line;
+    kept = kept.slice(0, -1);
+  }
+}
+
 export function formatMarkdownReport(findingsArg = [], optsArg = {}) {
   const findings = Array.isArray(findingsArg) ? findingsArg : (findingsArg?.findings || []);
   const opts = Array.isArray(findingsArg) ? (optsArg || {}) : (findingsArg || {});
@@ -1824,6 +1843,8 @@ export function formatMarkdownReport(findingsArg = [], optsArg = {}) {
     sections.push(lines.join("\n"));
   }
 
+  const recordLine = buildOverrideRecordLine(opts.auditOverrides, opts.headSha);
+
   if (displayFindings.length === 0 && activeFindings.length > 0) {
     sections.push("\n(No findings match the current filter)");
   } else if (findings.length === 0) {
@@ -1832,7 +1853,7 @@ export function formatMarkdownReport(findingsArg = [], optsArg = {}) {
     } else {
       sections.push("\nNo architecture rule violations detected.");
     }
-    return sections.join("\n") + "\n";
+    return sections.join("\n") + "\n" + recordLine;
   }
 
   function formatGroup(title, list, capEnabled) {
@@ -1942,11 +1963,23 @@ export function formatMarkdownReport(findingsArg = [], optsArg = {}) {
     sections.push(lines.join("\n"));
   }
 
+  const capNotice = "\n\n... and additional findings omitted to stay under the 60,000 character limit (see the job log for full list)\n";
   let report = sections.join("\n") + "\n";
-  if (report.length > 60000) {
-    const truncIdx = report.lastIndexOf("\n", 59500);
-    const cutPos = truncIdx > 50000 ? truncIdx : 59500;
-    report = report.slice(0, cutPos) + "\n\n... and additional findings omitted to stay under the 60,000 character limit (see the job log for full list)\n";
+  if (!recordLine) {
+    if (report.length > 60000) {
+      const truncIdx = report.lastIndexOf("\n", 59500);
+      const cutPos = truncIdx > 50000 ? truncIdx : 59500;
+      report = report.slice(0, cutPos) + capNotice;
+    }
+    return report;
   }
-  return report;
+  const maxVisible = 60000 - recordLine.length;
+  if (report.length > maxVisible) {
+    const maxCut = Math.max(0, maxVisible - capNotice.length);
+    const truncIdx = report.lastIndexOf("\n", maxCut);
+    const minCut = Math.max(0, maxCut - 9500);
+    const cutPos = truncIdx > minCut ? truncIdx : maxCut;
+    report = report.slice(0, cutPos) + capNotice;
+  }
+  return report + recordLine;
 }

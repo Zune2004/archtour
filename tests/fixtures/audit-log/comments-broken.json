@@ -1,0 +1,24 @@
+[
+  {
+    "html_url": "https://github.com/acme/app/pull/60#issuecomment-6000",
+    "issue_url": "https://api.github.com/repos/acme/app/issues/60",
+    "user": {
+      "login": "github-actions[bot]",
+      "type": "Bot"
+    },
+    "created_at": "2026-01-22T10:00:00Z",
+    "updated_at": "2026-01-22T10:00:00Z",
+    "body": "<!-- archtour-guardrails -->\n\n<!-- archtour-overrides v1 eyJ2IjoxLCJoZWFkU2hhIjoiNTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NSIsIm92ZXJyaWRlcyI6W3sicnVsZUlkIjoibm8taG9zdC1uZXR3b3JrIiwiZW50aXR5SWQiOiJzZXJ2aWNlOmFwcCIsIm92ZXJyaWRkZW5CeSI6ImFsaWNlIiwicmVhc29uIjoiPVNVTSgxLDIpIiwidGltZXN0YW1wIjoiMjAyNi0wMS0xNVQxMDowMDowMFoifV19 -->"
+  },
+  {
+    "html_url": "https://github.com/acme/app/pull/61#issuecomment-6100",
+    "issue_url": "https://api.github.com/repos/acme/app/issues/61",
+    "user": {
+      "login": "github-actions[bot]",
+      "type": "Bot"
+    },
+    "created_at": "2026-01-23T10:00:00Z",
+    "updated_at": "2026-01-23T10:00:00Z",
+    "body": "<!-- archtour-guardrails -->\n\n<!-- archtour-overrides v1 not-valid-base64!!! -->"
+  }
+]

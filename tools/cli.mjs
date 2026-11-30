@@ -488,6 +488,14 @@ function parseArgs(argv, command) {
       out.overrideSha = argv[++i];
     } else if (a.startsWith("--override-sha=")) {
       out.overrideSha = a.slice("--override-sha=".length);
+    } else if (a === "--pr-comments") {
+      out.prComments = argv[++i] ?? "";
+    } else if (a.startsWith("--pr-comments=")) {
+      out.prComments = a.slice("--pr-comments=".length);
+    } else if (a === "--bot-login") {
+      out.botLogin = argv[++i] ?? "";
+    } else if (a.startsWith("--bot-login=")) {
+      out.botLogin = a.slice("--bot-login=".length);
     } else if (a === "--version" || a === "-v") {
       out.version = true;
     } else if (a === "--help" || a === "-h") {
@@ -1240,6 +1248,7 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
     celebrations,
     policyChanges,
     headSha: opts.headSha || "",
+    auditOverrides,
     candidateFilesExamined: candidateFilesCount,
     noCandidateFiles: candidateFilesCount === 0,
     onlyLevels: opts.only ? String(opts.only).split(",").map(s => s.trim()).filter(Boolean) : null,
@@ -1492,7 +1501,7 @@ function printAuditHistoryHelp() {
 }
 
 function printAuditLogHelp() {
-  console.log("usage: archtour audit-log [<repoDir>] [--branch <ref>] [--since <date>] [--until <date>] [--max-commits <n>] [--as-of <YYYY-MM-DD>] [--json | --csv] [--out <file>]");
+  console.log("usage: archtour audit-log [<repoDir>] [--branch <ref>] [--since <date>] [--until <date>] [--max-commits <n>] [--as-of <YYYY-MM-DD>] [--pr-comments <file>] [--bot-login <login>] [--json | --csv] [--out <file>]");
   console.log("");
   console.log("Audit every change to the Archtour policy (.archtour/ exceptions, rules, baseline) from git history.");
   console.log("");
@@ -1502,6 +1511,8 @@ function printAuditLogHelp() {
   console.log("  --until <date>              Only commits on or before this committer date");
   console.log("  --max-commits <n>           Maximum policy-changing commits to read (default: 1000)");
   console.log("  --as-of <YYYY-MM-DD>        Date used for exception expiry (default: today UTC)");
+  console.log("  --pr-comments <file>        Read PR override records from exported GitHub issue/PR comments JSON");
+  console.log("  --bot-login <login>         Bot login expected on PR guardrail comments (default: github-actions[bot])");
   console.log("  --json                      Output machine-readable JSON");
   console.log("  --csv                       Output events as CSV (RFC 4180)");
   console.log("  --out <file>                Write the chosen output to a file instead of stdout");
