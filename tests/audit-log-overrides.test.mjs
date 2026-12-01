@@ -936,8 +936,11 @@ test("example 6: without --pr-comments output matches T-134 exactly", async () =
       const { prComments: _prComments, ...summaryWithEmpty } = docWithEmpty.summary;
       assert.deepEqual(summaryWithout, summaryWithEmpty);
       assert.deepEqual(docWithout.current, docWithEmpty.current);
-      // T-136b: warnings array present in both
-      assert.deepEqual(docWithout.warnings, docWithEmpty.warnings);
+      // T-137a: warnings array present in both
+      assert.deepEqual(docWithout.warnings, []); // T-137a: F9b, no --pr-comments still has no warnings
+      assert.deepEqual(docWithEmpty.warnings, [ // T-137a: F9b, an empty export now warns instead of being silent
+        `no Archtour PR comments from github-actions[bot] in ${path.join(tmpFile, "empty.json")} (0 comments read); check --bot-login`
+      ]);
     } finally {
       fs.rmSync(tmpFile, { recursive: true, force: true });
     }

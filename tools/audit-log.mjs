@@ -14,6 +14,9 @@ import { parseOverrideComment } from "./override.mjs";
 const GUARDRAILS_MARKER = "<!-- archtour-guardrails -->";
 const DEFAULT_BOT_LOGIN = "github-actions[bot]";
 const MAX_RECORDED_OVERRIDES = 50;
+// F8: override records are untrusted input; a hostile timestamp or sha must not reach the report or crash it.
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+const FULL_SHA_RE = /^[0-9a-f]{40}$/;
 
 const POLICY_PATHS = [
   ".archtour/exceptions.yml",
@@ -403,7 +406,7 @@ function makeEvent(commit, kind, file, key, weakened, before, after, message) {
   return event;
 }
 
-function parseLog(output) {
+function parseLog(output, prefix = "") {
   const commits = [];
   const tokens = String(output || "").split("\0");
   // Orchestrator (T-136b review): with -z, git ends every header field AND every changed file name with NUL:
@@ -423,7 +426,13 @@ function parseLog(output) {
     const subject = tokens[i++];
     const files = new Set();
     while (i < tokens.length) {
-      const name = tokens[i].replace(/^\n/, "");
+      let name = tokens[i].replace(/^\n/, "");
+      // `git log --name-only` prints repository-root-relative paths even when the repo folder is a subfolder;
+      // the pathspec and every later read are relative to the audited folder, so strip its prefix here.
+      if (prefix) {
+        if (!name.startsWith(prefix)) break;
+        name = name.slice(prefix.length);
+      }
       if (!name.startsWith(".archtour/")) break;
       files.add(name);
       i++;
@@ -657,7 +666,41 @@ function readPrCommentEvents(prCommentsPath, botLogin) {
 
     const record = decoded.value;
     const recordHeadSha = record.headSha || "";
-    for (const entry of record.overrides) {
+    for (let entryIndex = 0; entryIndex < record.overrides.length; entryIndex++) {
+      const entry = record.overrides[entryIndex];
+      const entryNumber = entryIndex + 1;
+      if (!ISO_TIMESTAMP_RE.test(entry.timestamp)) {
+        events.push(
+          makeEvent(
+            { date: commentDate, sha: "", author: botLogin, email: "", subject },
+            "parse-error",
+            "pr-comments",
+            commentUrl,
+            null,
+            undefined,
+            undefined,
+            `override entry ${entryNumber}: timestamp is not an ISO date-time`
+          )
+        );
+        continue;
+      }
+      const entrySha = entry.sha;
+      if (entrySha !== undefined && entrySha !== null && entrySha !== "" &&
+          (typeof entrySha !== "string" || !FULL_SHA_RE.test(entrySha))) {
+        events.push(
+          makeEvent(
+            { date: commentDate, sha: "", author: botLogin, email: "", subject },
+            "parse-error",
+            "pr-comments",
+            commentUrl,
+            null,
+            undefined,
+            undefined,
+            `override entry ${entryNumber}: sha is not a full commit SHA`
+          )
+        );
+        continue;
+      }
       const commit = entry.sha || recordHeadSha || "";
       const entityId = entry.entityId == null ? "" : String(entry.entityId);
       const dedupKey = `${prNum ?? ""}\u0000${entry.ruleId}\u0000${entityId}\u0000${commit}`;
@@ -831,6 +874,15 @@ export async function auditLog(repoDir = ".", opts = {}) {
     throw new AuditLogError(`unknown branch: ${branch}`);
   }
 
+  // When <repoDir> is a subfolder (a monorepo service), git log paths are root-relative but everything this command
+  // reads is relative to that folder. Keep the prefix to strip from log paths; `rev-parse --show-prefix` is "" at the root.
+  let prefix = "";
+  try {
+    prefix = (await runGit(dir, ["rev-parse", "--show-prefix"])).trim().replace(/\\/g, "/");
+  } catch {
+    prefix = "";
+  }
+
   const logArgs = [
     "log",
     "--first-parent",
@@ -851,12 +903,12 @@ export async function auditLog(repoDir = ".", opts = {}) {
     throw new AuditLogError(`git log failed: ${firstLine(err && err.message)}`);
   }
 
-  const commits = parseLog(logOutput)
+  const commits = parseLog(logOutput, prefix)
     .filter((commit) => withinDateRange(commit.date, since, until))
     .slice(0, maxCommits);
 
   // Check if max-commits was reached (more policy commits exist beyond the limit)
-  const totalPolicyCommits = parseLog(logOutput)
+  const totalPolicyCommits = parseLog(logOutput, prefix)
     .filter((commit) => withinDateRange(commit.date, since, until)).length;
   const maxCommitsReached = totalPolicyCommits > maxCommits;
 
@@ -877,7 +929,8 @@ export async function auditLog(repoDir = ".", opts = {}) {
     if (contentCache.has(cacheKey)) return contentCache.get(cacheKey);
     let content = null;
     try {
-      content = await runGit(dir, ["show", `${ref}:${filePath}`]);
+      // `./` makes the path relative to the audited folder (which may be a monorepo subfolder).
+      content = await runGit(dir, ["show", `${ref}:./${filePath}`]);
     } catch {
       content = null;
     }
@@ -927,9 +980,33 @@ export async function auditLog(repoDir = ".", opts = {}) {
     warnings.push(`--max-commits ${maxCommits} reached: ${hidden} older policy commits not shown`);
   }
 
+  // F2: a local `extends` that resolves outside .archtour/ is invisible to this git walk; say so once per path.
+  {
+    const policyRoot = path.resolve(dir, ".archtour");
+    const rulesLogical = LOGICAL_FILES.find((logical) => logical.name === "rules");
+    const outsideExtends = new Map();
+    for (const commit of commits) {
+      const rulesRead = await readLogical(commit.sha, rulesLogical);
+      if (!rulesRead) continue;
+      const parsed = parseRulesContent(rulesRead.content);
+      if (parsed.error) continue;
+      for (const entry of parsed.value.extends) {
+        const literal = String(entry).trim();
+        if (!literal || literal.startsWith("archtour:")) continue;
+        const resolved = path.resolve(policyRoot, literal);
+        const rel = path.relative(policyRoot, resolved);
+        const outside = rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel);
+        if (!outside) continue;
+        if (!outsideExtends.has(resolved)) outsideExtends.set(resolved, literal);
+      }
+    }
+    for (const literal of outsideExtends.values()) {
+      warnings.push(`extends "${literal}" is outside .archtour/; changes to that file are not in this log`);
+    }
+  }
+
   async function writeTree(rev, targetDir) {
     fs.mkdirSync(targetDir, { recursive: true });
-    const archtourDir = path.join(targetDir, ".archtour");
     let listing = "";
     try {
       listing = await runGit(dir, ["ls-tree", "-r", "--name-only", rev, "--", ".archtour"]);
@@ -937,12 +1014,16 @@ export async function auditLog(repoDir = ".", opts = {}) {
       listing = "";
     }
     const files = String(listing || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    for (const file of files) {
+    for (let file of files) {
+      file = file.replace(/\\/g, "/");
+      // Different git versions/builds list ls-tree paths either folder-relative or root-relative; normalise both.
+      if (prefix && file.startsWith(prefix)) file = file.slice(prefix.length);
+      if (!file.startsWith(".archtour/")) continue;
       const dest = path.join(targetDir, ...file.split("/"));
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       let content = "";
       try {
-        content = await runGit(dir, ["show", `${rev}:${file}`]);
+        content = await runGit(dir, ["show", `${rev}:./${file}`]);
       } catch {
         content = "";
       }
@@ -977,17 +1058,50 @@ export async function auditLog(repoDir = ".", opts = {}) {
       try { fs.rmSync(commitDir, { recursive: true, force: true }); } catch {}
     }
 
-    function hasLoosening(ruleId, target) {
-      return looseningEntries.some((entry) => {
-        if (entry.ruleId !== ruleId) return false;
-        if (target != null) {
-          return String(entry.description || "").includes(String(target));
+    const policyFilesParse = parentHasArchtour
+      ? await (async () => {
+          for (const logical of LOGICAL_FILES) {
+            for (const ref of [parent, commit.sha]) {
+              if (!ref) continue;
+              const r = await readLogical(ref, logical);
+              if (!r) continue;
+              if (parseFor(logical.name, r.content).error) return false;
+            }
+          }
+          return true;
+        })()
+      : false;
+
+    // F6: once check's own diff can be trusted, weakened is exactly "diffPolicy reports a loosening for this event".
+    // The file-level guesses are only a fallback when check cannot read the policy (review-15 F3 keeps its verdict).
+    const useLooseningVerdict = parentHasArchtour && policyFilesParse && !diffPolicyError;
+
+    function looseningEntryFor(change) {
+      for (const entry of looseningEntries) {
+        if (!entry) continue;
+        if (change.kind === "exception-added" || change.kind === "exception-changed" || change.kind === "exception-removed") {
+          const rule = change.key.split(" ")[0];
+          const target = change.key.split(" ").slice(1).join(" ");
+          if (entry.ruleId !== rule) continue;
+          if (entry.type !== "exception-added" && entry.type !== "exception-extended") continue;
+          const targetMatch = String(entry.description || "").match(/target:\s*"([^"]*)"/);
+          if (!targetMatch || targetMatch[1] !== target) continue;
+          return entry;
         }
-        return true;
-      });
+        if (change.kind === "extends-changed") {
+          if (entry.type === "extends-changed") return entry;
+          continue;
+        }
+        if (change.kind === "rule-added" || change.kind === "rule-removed" || change.kind === "rule-changed") {
+          if (entry.ruleId === change.key && (entry.type === "rule-changed" || entry.type === "rule-removed")) return entry;
+          continue;
+        }
+        if (entry.ruleId === change.key) return entry;
+      }
+      return null;
     }
 
-    // Track which loosening entries have been matched to events
+    // Loosening entries matched to a printed event; the rest become policy-loosened events.
     const matchedLoosening = new Set();
 
     let commitHadParseError = false;
@@ -1025,43 +1139,13 @@ export async function auditLog(repoDir = ".", opts = {}) {
       const changes = diffFor(logical.name, beforeValue, afterValue);
       for (const change of changes) {
         let weakened = change.weakened;
-        if (!parentHasArchtour) {
-          weakened = change.weakened;
-        } else if (change.kind === "rule-changed") {
-          const onlyWhereOwners = Object.keys(change.before || {}).every((k) => k === "where" || k === "owners");
-          const matched = hasLoosening(change.key, null);
-          if (matched) {
+        if (useLooseningVerdict) {
+          const entry = looseningEntryFor(change);
+          if (entry) {
             weakened = true;
-            matchedLoosening.add(change.key);
-          } else if (onlyWhereOwners) {
-            weakened = null;
+            matchedLoosening.add(entry);
           } else {
-            weakened = change.weakened;
-          }
-        } else if (change.kind === "exception-added" || change.kind === "exception-changed" || change.kind === "exception-removed") {
-          const target = change.key.split(" ").slice(1).join(" ");
-          const matched = hasLoosening(change.key.split(" ")[0], target);
-          if (matched) {
-            weakened = true;
-            matchedLoosening.add(change.key.split(" ")[0] + "::" + target);
-          } else {
-            weakened = change.weakened;
-          }
-        } else if (change.kind === "extends-changed") {
-          const matched = looseningEntries.some((entry) => entry.type === "extends-changed");
-          if (matched) {
-            weakened = true;
-            matchedLoosening.add("type:extends-changed");
-          } else {
-            weakened = change.weakened;
-          }
-        } else {
-          const matched = hasLoosening(change.key, null);
-          if (matched) {
-            weakened = true;
-            matchedLoosening.add(change.key);
-          } else {
-            weakened = change.weakened;
+            weakened = false;
           }
         }
         events.push(
@@ -1070,22 +1154,9 @@ export async function auditLog(repoDir = ".", opts = {}) {
       }
     }
 
-    // Add policy-loosened events for unmatched loosening entries
+    // Add policy-loosened events for loosening entries no printed event accounts for.
     for (const entry of looseningEntries) {
-      let matched = false;
-      if (entry.description) {
-        const targetMatch = entry.description.match(/target:\s*"([^"]+)"/);
-        if (targetMatch) {
-          const target = targetMatch[1];
-          if (matchedLoosening.has(entry.ruleId + "::" + target)) matched = true;
-        } else {
-          if (matchedLoosening.has(entry.ruleId)) matched = true;
-        }
-      } else {
-        if (matchedLoosening.has(entry.ruleId)) matched = true;
-      }
-      if (entry.type === "extends-changed" && matchedLoosening.has("type:extends-changed")) matched = true;
-      if (matched) continue;
+      if (matchedLoosening.has(entry)) continue;
       events.push(
         makeEvent(commit, "policy-loosened", ".archtour/", entry.ruleId, true, undefined, undefined, entry.description)
       );
@@ -1120,13 +1191,15 @@ export async function auditLog(repoDir = ".", opts = {}) {
     }
   }
 
+  let commentsRead = 0;
+  let botCommentsWithMarker = 0;
+  let recordsDecoded = 0;
+  let prCommentEvents = [];
+
   if (prCommentsPath) {
     const prEvents = readPrCommentEvents(prCommentsPath, botLogin).filter((event) =>
       withinDateRange(event.date, since, until)
     );
-    let commentsRead = 0;
-    let botCommentsWithMarker = 0;
-    let recordsDecoded = 0;
     try {
       const raw = fs.readFileSync(prCommentsPath, "utf8");
       const comments = parsePrCommentsJson(raw, prCommentsPath);
@@ -1147,9 +1220,10 @@ export async function auditLog(repoDir = ".", opts = {}) {
       }
     } catch {}
 
-    // Warning: no bot comments with guardrails marker
-    if (botCommentsWithMarker === 0 && commentsRead > 0) {
-      warnings.push(`no Archtour PR comments from ${botLogin} in ${prCommentsPath} (${commentsRead} comments read); check --bot-login`);
+    // F9b: zero matching comments (including an empty export) is a likely --bot-login mistake; always warn.
+    if (botCommentsWithMarker === 0) {
+      const label = typeof opts.prComments === "string" ? opts.prComments : prCommentsPath;
+      warnings.push(`no Archtour PR comments from ${botLogin} in ${label} (${commentsRead} comments read); check --bot-login`);
     }
 
     if (prEvents.length > 0) {
@@ -1171,68 +1245,7 @@ export async function auditLog(repoDir = ".", opts = {}) {
       // Cross-check pr-override events against approver comments
       crossCheckOverrides(events, prCommentsPath);
     }
-
-    // Add prComments to summary
-    const tipReadExc = await readLogical(head, LOGICAL_FILES[0]);
-    let tipExceptions = { map: new Map(), list: [] };
-    if (tipReadExc) {
-      const parsed = parseExceptionsContent(tipReadExc.content);
-      if (!parsed.error) tipExceptions = parsed.value;
-    }
-
-    const addedByKey = new Map();
-    for (const event of events) {
-      if (event.kind !== "exception-added" && event.kind !== "exception-changed") continue;
-      if (addedByKey.has(event.key)) continue;
-      addedByKey.set(event.key, {
-        commit: event.commit,
-        date: event.date,
-        author: event.author
-      });
-    }
-
-    const currentExceptions = tipExceptions.list.map((entry) => {
-      const key = `${entry.rule} ${entry.target}`;
-      return {
-        rule: entry.rule,
-        target: entry.target,
-        reason: entry.reason,
-        owner: entry.owner,
-        expires: entry.expires,
-        added: addedByKey.get(key) || null,
-        status: statusFor(entry.expires, asOf)
-      };
-    });
-
-    const byKind = {};
-    for (const event of events) byKind[event.kind] = (byKind[event.kind] || 0) + 1;
-    const sortedByKind = {};
-    for (const kind of Object.keys(byKind).sort()) sortedByKind[kind] = byKind[kind];
-
-    const prCommentEvents = events.filter((event) => event.kind === "pr-override");
-    const prComments = {
-      read: commentsRead,
-      botComments: botCommentsWithMarker,
-      records: recordsDecoded,
-      unverified: prCommentEvents.filter((event) => event.after?.verified !== "matched").length
-    };
-
-    return {
-      repo: dir,
-      branch,
-      head,
-      since: opts.since == null ? null : String(opts.since),
-      until: opts.until == null ? null : String(opts.until),
-      asOf,
-      events,
-      current: { exceptions: currentExceptions },
-      summary: {
-        byKind: sortedByKind,
-        weakened: events.filter((event) => event.weakened === true).length,
-        prComments
-      },
-      warnings
-    };
+    prCommentEvents = events.filter((event) => event.kind === "pr-override");
   }
 
   const tipRead = await readLogical(head, LOGICAL_FILES[0]);
@@ -1266,29 +1279,24 @@ export async function auditLog(repoDir = ".", opts = {}) {
     };
   });
 
-  // If tip exceptions file doesn't parse, current.exceptions should be null
-  if (tipParseErrors.has("exceptions")) {
-    return {
-      repo: dir,
-      branch,
-      head,
-      since: opts.since == null ? null : String(opts.since),
-      until: opts.until == null ? null : String(opts.until),
-      asOf,
-      events,
-      current: { exceptions: null },
-      summary: {
-        byKind: {},
-        weakened: events.filter((event) => event.weakened === true).length
-      },
-      warnings
-    };
-  }
-
   const byKind = {};
   for (const event of events) byKind[event.kind] = (byKind[event.kind] || 0) + 1;
   const sortedByKind = {};
   for (const kind of Object.keys(byKind).sort()) sortedByKind[kind] = byKind[kind];
+
+  // F3: one result builder for both paths, so --pr-comments can never change byKind or turn null exceptions into [].
+  const summary = {
+    byKind: sortedByKind,
+    weakened: events.filter((event) => event.weakened === true).length
+  };
+  if (prCommentsPath) {
+    summary.prComments = {
+      read: commentsRead,
+      botComments: botCommentsWithMarker,
+      records: recordsDecoded,
+      unverified: prCommentEvents.filter((event) => event.after?.verified !== "matched").length
+    };
+  }
 
   return {
     repo: dir,
@@ -1298,11 +1306,8 @@ export async function auditLog(repoDir = ".", opts = {}) {
     until: opts.until == null ? null : String(opts.until),
     asOf,
     events,
-    current: { exceptions: currentExceptions },
-    summary: {
-      byKind: sortedByKind,
-      weakened: events.filter((event) => event.weakened === true).length
-    },
+    current: { exceptions: tipParseErrors.has("exceptions") ? null : currentExceptions },
+    summary,
     warnings
   };
 }
@@ -1346,9 +1351,9 @@ export function formatAuditLogText(result) {
       const marker = event.weakened === true ? " [WEAKENED]" : "";
       const unverifiedMarker = event.kind === "pr-override" && event.after?.verified !== "matched" ? " [UNVERIFIED]" : "";
       const message = event.message ? ` (${escapeControlChars(event.message)})` : "";
-      const commitShort = event.commit ? event.commit.slice(0, 7) : "-";
+      const commitShort = event.commit ? escapeControlChars(event.commit.slice(0, 7)) : "-";
       lines.push(
-        `${event.date} ${commitShort} ${escapeControlChars(event.author)} ${escapeControlChars(event.kind)} ` +
+        `${escapeControlChars(event.date)} ${commitShort} ${escapeControlChars(event.author)} ${escapeControlChars(event.kind)} ` +
           `${escapeControlChars(event.key || "-")} ${escapeControlChars(displayValue(event.before))} -> ${escapeControlChars(displayValue(event.after))}${marker}${unverifiedMarker}${message}`
       );
     }
