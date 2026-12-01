@@ -17,6 +17,7 @@ const PROCESS_OWNER_FILES = new Set(PROCESS_OWNERS.map((o) => o.file));
 
 const FS_WRITERS = [
   { file: "changed.mjs", reason: "temporary folders for rendering + writes rendered chart files" },
+  { file: "audit-log.mjs", reason: "temporary folders holding each commit's .archtour/ tree for diffPolicy (T-136)" },
   { file: "cli.mjs", reason: "output files the user asked for with -o/--md-out and JSON specs" },
   { file: "facts-cache.mjs", reason: "the facts cache" },
   { file: "helm-render.mjs", reason: "temporary folders for rendering" },

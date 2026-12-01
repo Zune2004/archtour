@@ -606,7 +606,9 @@ test("a .yml to .yaml rename is not an add plus a remove", async () => {
   });
 });
 
-test("an unparsable version gives one parse-error and is empty for the next commit", async () => {
+// T-136a: after a parse error the next commit is compared with the last version that parsed (review-15 F3), so the
+// fixing commit lists only rule-b; before, it listed rule-a and rule-b as added against an empty state.
+test("an unparsable version gives one parse-error and the next commit is compared with the last version that parsed", async () => {
   await withRepo("archtour-audit-log-parse-", async (dir) => {
     writeRules(dir, { version: 1, rules: [{ id: "rule-a", level: "hard" }] });
     const c1 = commitAll(dir, { message: "valid rules", date: "2024-01-01T00:00:00+0000" });
@@ -625,16 +627,9 @@ test("an unparsable version gives one parse-error and is empty for the next comm
 
     const result = auditJson(dir);
 
-    const [first, second, parseError, last] = result.events;
-    assert.deepEqual([first, second, last], [
-      {
-        ...baseEvent(c3, "2024-01-03T00:00:00.000Z", "fix rules"),
-        kind: "rule-added",
-        file: ".archtour/rules.yml",
-        key: "rule-a",
-        weakened: false,
-        after: { level: "hard", enforce_from: null, owners: null, adjustable: null }
-      },
+    assert.strictEqual(result.events.length, 3); // T-136a: was 4 (rule-a is no longer re-added by c3)
+    const [first, parseError, last] = result.events; // T-136a: was [first, second, parseError, last]
+    assert.deepEqual([first, last], [
       {
         ...baseEvent(c3, "2024-01-03T00:00:00.000Z", "fix rules"),
         kind: "rule-added",

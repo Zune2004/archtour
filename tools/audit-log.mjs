@@ -3,10 +3,12 @@
 // exception, rule, extends and baseline change with commit, date, author and reason.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 
 import { runGit } from "./history.mjs";
+import { diffPolicy, loadRules, loadExceptionsFile } from "./rules.mjs";
 
 const GUARDRAILS_MARKER = "<!-- archtour-guardrails -->";
 const DEFAULT_BOT_LOGIN = "github-actions[bot]";
@@ -204,8 +206,11 @@ function parseBaselineContent(content) {
   if (typeof doc !== "object" || Array.isArray(doc)) {
     return { error: "baseline must be a JSON object of rule counts" };
   }
+  const data = (doc && typeof doc === "object" && !Array.isArray(doc) && doc.rules && typeof doc.rules === "object" && !Array.isArray(doc.rules))
+    ? doc.rules
+    : doc;
   const map = new Map();
-  for (const [key, value] of Object.entries(doc)) {
+  for (const [key, value] of Object.entries(data)) {
     if (typeof value !== "number" || !Number.isFinite(value)) {
       return { error: `baseline count for "${key}" must be a number` };
     }
@@ -761,7 +766,7 @@ export async function auditLog(repoDir = ".", opts = {}) {
     "--format=%x1e%H%x1f%P%x1f%cI%x1f%an%x1f%ae%x1f%s",
     branch,
     "--",
-    ...POLICY_PATHS
+    ".archtour"
   ];
 
   let logOutput;
@@ -797,15 +802,94 @@ export async function auditLog(repoDir = ".", opts = {}) {
     return null;
   }
 
+  async function lastParsedBefore(startRef, logical) {
+    let cur = startRef;
+    const seen = new Set();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const r = await readLogical(cur, logical);
+      if (!r) {
+        return emptyState(logical.name);
+      }
+      const parsed = parseFor(logical.name, r.content);
+      if (!parsed.error) return parsed.value;
+      try {
+        cur = (await runGit(dir, ["rev-parse", `${cur}^`])).trim();
+      } catch {
+        cur = null;
+      }
+    }
+    return emptyState(logical.name);
+  }
+
   const events = [];
+
+  async function writeTree(rev, targetDir) {
+    fs.mkdirSync(targetDir, { recursive: true });
+    const archtourDir = path.join(targetDir, ".archtour");
+    let listing = "";
+    try {
+      listing = await runGit(dir, ["ls-tree", "-r", "--name-only", rev, "--", ".archtour"]);
+    } catch {
+      listing = "";
+    }
+    const files = String(listing || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    for (const file of files) {
+      const dest = path.join(targetDir, ...file.split("/"));
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      let content = "";
+      try {
+        content = await runGit(dir, ["show", `${rev}:${file}`]);
+      } catch {
+        content = "";
+      }
+      fs.writeFileSync(dest, content, "utf8");
+    }
+  }
 
   for (const commit of commits) {
     const parent = commit.parents[0] || null;
 
+    // Build diffPolicy result for this commit by writing both .archtour trees to temp folders.
+    let looseningEntries = [];
+    const parentDir = fs.mkdtempSync(path.join(os.tmpdir(), "archtour-audit-parent-"));
+    const commitDir = fs.mkdtempSync(path.join(os.tmpdir(), "archtour-audit-commit-"));
+    let parentHasArchtour = false;
+    try {
+      if (parent) {
+        await writeTree(parent, parentDir);
+        parentHasArchtour = fs.existsSync(path.join(parentDir, ".archtour"));
+      }
+      await writeTree(commit.sha, commitDir);
+      const dp = diffPolicy(parentDir, commitDir);
+      looseningEntries = Array.isArray(dp.loosening) ? dp.loosening : [];
+    } catch {
+      looseningEntries = [];
+    } finally {
+      try { fs.rmSync(parentDir, { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(commitDir, { recursive: true, force: true }); } catch {}
+    }
+
+    function hasLoosening(ruleId, target) {
+      return looseningEntries.some((entry) => {
+        if (entry.ruleId !== ruleId) return false;
+        if (target != null) {
+          return String(entry.description || "").includes(String(target));
+        }
+        return true;
+      });
+    }
+
+    // Track which loosening entries have been matched to events
+    const matchedLoosening = new Set();
+
     for (const logical of LOGICAL_FILES) {
       // Orchestrator: only the files this commit changed; an untouched file has no events (and an untouched
       // unparsable file must not give a parse-error again on every later commit).
-      if (!logical.candidates.some((candidate) => commit.files.has(candidate))) continue;
+      // But we still run diffPolicy for all commits to get loosening entries for policy-loosened events.
+      const commitChangedThisFile = logical.candidates.some((candidate) => commit.files.has(candidate));
+      if (!commitChangedThisFile) continue;
+
       const afterRead = await readLogical(commit.sha, logical);
       let afterPath = afterRead ? afterRead.path : null;
       let afterValue = emptyState(logical.name);
@@ -816,25 +900,88 @@ export async function auditLog(repoDir = ".", opts = {}) {
         else afterValue = parsed.value;
       }
 
-      const beforeRead = parent ? await readLogical(parent, logical) : null;
       let beforeValue = emptyState(logical.name);
-      if (beforeRead) {
-        const parsed = parseFor(logical.name, beforeRead.content);
-        if (!parsed.error) beforeValue = parsed.value;
+      if (parent) {
+        beforeValue = await lastParsedBefore(parent, logical);
       }
 
       if (afterError) {
         events.push(makeEvent(commit, "parse-error", afterPath, "", null, undefined, undefined, afterError));
         continue;
       }
-      if (!afterRead && !beforeRead) continue;
 
-      const file = afterPath || beforeRead.path;
-      for (const change of diffFor(logical.name, beforeValue, afterValue)) {
+      const beforeReadForFile = parent ? await readLogical(parent, logical) : null;
+      const file = afterPath || (beforeReadForFile ? beforeReadForFile.path : null) || logical.candidates[0];
+      const changes = diffFor(logical.name, beforeValue, afterValue);
+      // Determine weakened for each existing event
+      for (const change of changes) {
+        let weakened = change.weakened;
+        // rule-changed with only where/owners stays null unless loosening entry exists
+        if (!parentHasArchtour) {
+          weakened = change.weakened;
+        } else if (change.kind === "rule-changed") {
+          const onlyWhereOwners = Object.keys(change.before || {}).every((k) => k === "where" || k === "owners");
+          const matched = hasLoosening(change.key, null);
+          if (matched) {
+            weakened = true;
+            matchedLoosening.add(change.key);
+          } else if (onlyWhereOwners) {
+            weakened = null;
+          } else {
+            weakened = change.weakened;
+          }
+        } else if (change.kind === "exception-added" || change.kind === "exception-changed" || change.kind === "exception-removed") {
+          const target = change.key.split(" ").slice(1).join(" ");
+          const matched = hasLoosening(change.key.split(" ")[0], target);
+          if (matched) {
+            weakened = true;
+            matchedLoosening.add(change.key.split(" ")[0] + "::" + target);
+          } else {
+            weakened = change.weakened;
+          }
+        } else if (change.kind === "extends-changed") {
+          // Orchestrator (T-136a review): check reports an extends change under ruleId "policy:.archtour".
+          const matched = looseningEntries.some((entry) => entry.type === "extends-changed");
+          if (matched) {
+            weakened = true;
+            matchedLoosening.add("type:extends-changed");
+          } else {
+            weakened = change.weakened;
+          }
+        } else {
+          const matched = hasLoosening(change.key, null);
+          if (matched) {
+            weakened = true;
+            matchedLoosening.add(change.key);
+          } else {
+            weakened = change.weakened;
+          }
+        }
         events.push(
-          makeEvent(commit, change.kind, file, change.key, change.weakened, change.before, change.after)
+          makeEvent(commit, change.kind, file, change.key, weakened, change.before, change.after)
         );
       }
+    }
+
+    // Add policy-loosened events for unmatched loosening entries
+    for (const entry of looseningEntries) {
+      let matched = false;
+      if (entry.description) {
+        const targetMatch = entry.description.match(/target:\s*"([^"]+)"/);
+        if (targetMatch) {
+          const target = targetMatch[1];
+          if (matchedLoosening.has(entry.ruleId + "::" + target)) matched = true;
+        } else {
+          if (matchedLoosening.has(entry.ruleId)) matched = true;
+        }
+      } else {
+        if (matchedLoosening.has(entry.ruleId)) matched = true;
+      }
+      if (entry.type === "extends-changed" && matchedLoosening.has("type:extends-changed")) matched = true;
+      if (matched) continue;
+      events.push(
+        makeEvent(commit, "policy-loosened", ".archtour/", entry.ruleId, true, undefined, undefined, entry.description)
+      );
     }
   }
 
