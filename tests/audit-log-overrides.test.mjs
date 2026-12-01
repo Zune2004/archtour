@@ -929,8 +929,13 @@ test("example 6: without --pr-comments output matches T-134 exactly", async () =
       const docWithEmpty = JSON.parse(resultWithEmpty.stdout);
 
       assert.deepEqual(docWithout.events, docWithEmpty.events);
-      assert.deepEqual(docWithout.summary, docWithEmpty.summary);
+      // T-136b: summary differs by prComments key (present only with --pr-comments)
+      const { prComments, ...summaryWithout } = docWithout.summary;
+      const { prComments: _prComments, ...summaryWithEmpty } = docWithEmpty.summary;
+      assert.deepEqual(summaryWithout, summaryWithEmpty);
       assert.deepEqual(docWithout.current, docWithEmpty.current);
+      // T-136b: warnings array present in both
+      assert.deepEqual(docWithout.warnings, docWithEmpty.warnings);
     } finally {
       fs.rmSync(tmpFile, { recursive: true, force: true });
     }

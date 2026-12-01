@@ -137,7 +137,9 @@ test("exceptions: add, change and remove, newest first and sorted by key", async
 
     const result = auditJson(dir);
 
-    assert.deepEqual(Object.keys(result), ["repo", "branch", "head", "since", "until", "asOf", "events", "current", "summary"]);
+    // T-136b: `warnings` (always present) comes right after `summary`.
+    assert.deepEqual(Object.keys(result), ["repo", "branch", "head", "since", "until", "asOf", "events", "current", "summary", "warnings"]);
+    assert.deepEqual(result.warnings, []); // T-136b
     assert.equal(result.branch, "HEAD");
     assert.equal(result.head, c3);
     assert.equal(result.since, null);

@@ -404,23 +404,30 @@ function makeEvent(commit, kind, file, key, weakened, before, after, message) {
 
 function parseLog(output) {
   const commits = [];
-  for (const chunk of String(output || "").split("\u001e")) {
-    if (!chunk) continue;
-    const [header, ...fileLines] = chunk.split("\n");
-    const parts = header.split("\u001f");
-    if (parts.length < 6) continue;
-    const sha = parts[0].trim();
-    if (!/^[0-9a-f]{7,64}$/.test(sha)) continue;
-    const parents = parts[1].trim() ? parts[1].trim().split(" ") : [];
-    commits.push({
-      sha,
-      parents,
-      date: parts[2],
-      author: parts[3],
-      email: parts[4],
-      subject: parts[5],
-      files: new Set(fileLines.map((line) => line.trim()).filter(Boolean))
-    });
+  const tokens = String(output || "").split("\0");
+  // Orchestrator (T-136b review): with -z, git ends every header field AND every changed file name with NUL:
+  // sha\0parents\0date\0author\0email\0subject\0\n.archtour/a.yml\0.archtour/b.yml\0sha\0...
+  // The pathspec is ".archtour", so every file name starts with ".archtour/" (the first one after a "\n"); the header
+  // fields are read by position, so a subject or name can never be taken for a file or a commit.
+  let i = 0;
+  while (i < tokens.length) {
+    const sha = tokens[i++];
+    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha)) continue;
+    if (i + 5 > tokens.length) break;
+    const parentsField = tokens[i++].trim();
+    const parents = parentsField ? parentsField.split(" ") : [];
+    const date = tokens[i++];
+    const author = tokens[i++];
+    const email = tokens[i++];
+    const subject = tokens[i++];
+    const files = new Set();
+    while (i < tokens.length) {
+      const name = tokens[i].replace(/^\n/, "");
+      if (!name.startsWith(".archtour/")) break;
+      files.add(name);
+      i++;
+    }
+    commits.push({ sha, parents, date, author, email, subject, files });
   }
   return commits;
 }
@@ -763,7 +770,8 @@ export async function auditLog(repoDir = ".", opts = {}) {
     "--diff-merges=first-parent",
     "--no-renames",
     "--name-only",
-    "--format=%x1e%H%x1f%P%x1f%cI%x1f%an%x1f%ae%x1f%s",
+    "-z",
+    "--format=%H%x00%P%x00%cI%x00%an%x00%ae%x00%s",
     branch,
     "--",
     ".archtour"
@@ -779,6 +787,22 @@ export async function auditLog(repoDir = ".", opts = {}) {
   const commits = parseLog(logOutput)
     .filter((commit) => withinDateRange(commit.date, since, until))
     .slice(0, maxCommits);
+
+  // Check if max-commits was reached (more policy commits exist beyond the limit)
+  const totalPolicyCommits = parseLog(logOutput)
+    .filter((commit) => withinDateRange(commit.date, since, until)).length;
+  const maxCommitsReached = totalPolicyCommits > maxCommits;
+
+  // Check for shallow clone
+  let isShallow = false;
+  let oldestCommitSha = null;
+  try {
+    const shallowCheck = (await runGit(dir, ["rev-parse", "--is-shallow-repository"])).trim();
+    isShallow = shallowCheck === "true";
+    if (isShallow && commits.length > 0) {
+      oldestCommitSha = commits[commits.length - 1].sha.slice(0, 7);
+    }
+  } catch {}
 
   const contentCache = new Map();
   async function readAt(ref, filePath) {
@@ -823,6 +847,18 @@ export async function auditLog(repoDir = ".", opts = {}) {
   }
 
   const events = [];
+  const warnings = [];
+
+  // Shallow clone warning
+  if (isShallow && oldestCommitSha) {
+    warnings.push(`shallow clone: history before ${oldestCommitSha} is missing; run git fetch --unshallow for a complete log`);
+  }
+
+  // Max commits warning
+  if (maxCommitsReached) {
+    const hidden = totalPolicyCommits - maxCommits;
+    warnings.push(`--max-commits ${maxCommits} reached: ${hidden} older policy commits not shown`);
+  }
 
   async function writeTree(rev, targetDir) {
     fs.mkdirSync(targetDir, { recursive: true });
@@ -847,11 +883,15 @@ export async function auditLog(repoDir = ".", opts = {}) {
     }
   }
 
+  // Track tip file parse errors for warnings
+  const tipParseErrors = new Map();
+
   for (const commit of commits) {
     const parent = commit.parents[0] || null;
 
     // Build diffPolicy result for this commit by writing both .archtour trees to temp folders.
     let looseningEntries = [];
+    let diffPolicyError = null;
     const parentDir = fs.mkdtempSync(path.join(os.tmpdir(), "archtour-audit-parent-"));
     const commitDir = fs.mkdtempSync(path.join(os.tmpdir(), "archtour-audit-commit-"));
     let parentHasArchtour = false;
@@ -863,8 +903,8 @@ export async function auditLog(repoDir = ".", opts = {}) {
       await writeTree(commit.sha, commitDir);
       const dp = diffPolicy(parentDir, commitDir);
       looseningEntries = Array.isArray(dp.loosening) ? dp.loosening : [];
-    } catch {
-      looseningEntries = [];
+    } catch (err) {
+      diffPolicyError = err;
     } finally {
       try { fs.rmSync(parentDir, { recursive: true, force: true }); } catch {}
       try { fs.rmSync(commitDir, { recursive: true, force: true }); } catch {}
@@ -883,10 +923,10 @@ export async function auditLog(repoDir = ".", opts = {}) {
     // Track which loosening entries have been matched to events
     const matchedLoosening = new Set();
 
+    let commitHadParseError = false;
+    let commitHadEvents = false;
+
     for (const logical of LOGICAL_FILES) {
-      // Orchestrator: only the files this commit changed; an untouched file has no events (and an untouched
-      // unparsable file must not give a parse-error again on every later commit).
-      // But we still run diffPolicy for all commits to get loosening entries for policy-loosened events.
       const commitChangedThisFile = logical.candidates.some((candidate) => commit.files.has(candidate));
       if (!commitChangedThisFile) continue;
 
@@ -906,17 +946,18 @@ export async function auditLog(repoDir = ".", opts = {}) {
       }
 
       if (afterError) {
+        commitHadParseError = true;
         events.push(makeEvent(commit, "parse-error", afterPath, "", null, undefined, undefined, afterError));
         continue;
       }
 
+      commitHadEvents = true;
+
       const beforeReadForFile = parent ? await readLogical(parent, logical) : null;
       const file = afterPath || (beforeReadForFile ? beforeReadForFile.path : null) || logical.candidates[0];
       const changes = diffFor(logical.name, beforeValue, afterValue);
-      // Determine weakened for each existing event
       for (const change of changes) {
         let weakened = change.weakened;
-        // rule-changed with only where/owners stays null unless loosening entry exists
         if (!parentHasArchtour) {
           weakened = change.weakened;
         } else if (change.kind === "rule-changed") {
@@ -940,7 +981,6 @@ export async function auditLog(repoDir = ".", opts = {}) {
             weakened = change.weakened;
           }
         } else if (change.kind === "extends-changed") {
-          // Orchestrator (T-136a review): check reports an extends change under ruleId "policy:.archtour".
           const matched = looseningEntries.some((entry) => entry.type === "extends-changed");
           if (matched) {
             weakened = true;
@@ -982,6 +1022,34 @@ export async function auditLog(repoDir = ".", opts = {}) {
       events.push(
         makeEvent(commit, "policy-loosened", ".archtour/", entry.ruleId, true, undefined, undefined, entry.description)
       );
+      commitHadEvents = true;
+    }
+
+    // Warning: diffPolicy threw but commit has no parse-error event
+    if (diffPolicyError && !commitHadParseError) {
+      const shortSha = commit.sha.slice(0, 7);
+      // Orchestrator (T-136b review): drop both temp folders (and the separator after them), not only os.tmpdir().
+      let reason = String(diffPolicyError.message || diffPolicyError);
+      for (const tempDir of [parentDir, commitDir]) reason = reason.split(tempDir + path.sep).join("").split(tempDir).join("");
+      reason = reason.replace(/\\/g, "/");
+      warnings.push(`${shortSha} .archtour/ is not a valid policy for check (${reason}); weakening for this commit is judged from file changes only`);
+    }
+  }
+
+  // Check tip file parse errors
+  for (const logical of LOGICAL_FILES) {
+    const tipRead = await readLogical(head, logical);
+    if (tipRead) {
+      const parsed = parseFor(logical.name, tipRead.content);
+      if (parsed.error) {
+        const filePath = tipRead.path;
+        if (logical.name === "exceptions") {
+          warnings.push(`${filePath} at the branch tip does not parse; current exceptions are unknown`);
+        } else {
+          warnings.push(`${filePath} at the branch tip does not parse`);
+        }
+        tipParseErrors.set(logical.name, true);
+      }
     }
   }
 
@@ -989,6 +1057,34 @@ export async function auditLog(repoDir = ".", opts = {}) {
     const prEvents = readPrCommentEvents(prCommentsPath, botLogin).filter((event) =>
       withinDateRange(event.date, since, until)
     );
+    let commentsRead = 0;
+    let botCommentsWithMarker = 0;
+    let recordsDecoded = 0;
+    try {
+      const raw = fs.readFileSync(prCommentsPath, "utf8");
+      const comments = parsePrCommentsJson(raw, prCommentsPath);
+      commentsRead = comments.length;
+      for (const comment of comments) {
+        if (comment.user?.type === "Bot" && comment.user?.login === botLogin) {
+          if (typeof comment.body === "string" && comment.body.includes(GUARDRAILS_MARKER)) {
+            botCommentsWithMarker++;
+            const found = extractOverrideRecordLine(comment.body);
+            if (found && !found.error) {
+              const decoded = decodeOverrideRecord(found.payload);
+              if (!decoded.error) {
+                recordsDecoded += decoded.value.overrides?.length || 0;
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+
+    // Warning: no bot comments with guardrails marker
+    if (botCommentsWithMarker === 0 && commentsRead > 0) {
+      warnings.push(`no Archtour PR comments from ${botLogin} in ${prCommentsPath} (${commentsRead} comments read); check --bot-login`);
+    }
+
     if (prEvents.length > 0) {
       const prSet = new Set(prEvents);
       events.push(...prEvents);
@@ -1005,6 +1101,60 @@ export async function auditLog(repoDir = ".", opts = {}) {
         return 0;
       });
     }
+
+    // Add prComments to summary
+    const tipReadExc = await readLogical(head, LOGICAL_FILES[0]);
+    let tipExceptions = { map: new Map(), list: [] };
+    if (tipReadExc) {
+      const parsed = parseExceptionsContent(tipReadExc.content);
+      if (!parsed.error) tipExceptions = parsed.value;
+    }
+
+    const addedByKey = new Map();
+    for (const event of events) {
+      if (event.kind !== "exception-added" && event.kind !== "exception-changed") continue;
+      if (addedByKey.has(event.key)) continue;
+      addedByKey.set(event.key, {
+        commit: event.commit,
+        date: event.date,
+        author: event.author
+      });
+    }
+
+    const currentExceptions = tipExceptions.list.map((entry) => {
+      const key = `${entry.rule} ${entry.target}`;
+      return {
+        rule: entry.rule,
+        target: entry.target,
+        reason: entry.reason,
+        owner: entry.owner,
+        expires: entry.expires,
+        added: addedByKey.get(key) || null,
+        status: statusFor(entry.expires, asOf)
+      };
+    });
+
+    const byKind = {};
+    for (const event of events) byKind[event.kind] = (byKind[event.kind] || 0) + 1;
+    const sortedByKind = {};
+    for (const kind of Object.keys(byKind).sort()) sortedByKind[kind] = byKind[kind];
+
+    return {
+      repo: dir,
+      branch,
+      head,
+      since: opts.since == null ? null : String(opts.since),
+      until: opts.until == null ? null : String(opts.until),
+      asOf,
+      events,
+      current: { exceptions: currentExceptions },
+      summary: {
+        byKind: sortedByKind,
+        weakened: events.filter((event) => event.weakened === true).length,
+        prComments: { read: commentsRead, botComments: botCommentsWithMarker, records: recordsDecoded }
+      },
+      warnings
+    };
   }
 
   const tipRead = await readLogical(head, LOGICAL_FILES[0]);
@@ -1038,6 +1188,25 @@ export async function auditLog(repoDir = ".", opts = {}) {
     };
   });
 
+  // If tip exceptions file doesn't parse, current.exceptions should be null
+  if (tipParseErrors.has("exceptions")) {
+    return {
+      repo: dir,
+      branch,
+      head,
+      since: opts.since == null ? null : String(opts.since),
+      until: opts.until == null ? null : String(opts.until),
+      asOf,
+      events,
+      current: { exceptions: null },
+      summary: {
+        byKind: {},
+        weakened: events.filter((event) => event.weakened === true).length
+      },
+      warnings
+    };
+  }
+
   const byKind = {};
   for (const event of events) byKind[event.kind] = (byKind[event.kind] || 0) + 1;
   const sortedByKind = {};
@@ -1055,7 +1224,8 @@ export async function auditLog(repoDir = ".", opts = {}) {
     summary: {
       byKind: sortedByKind,
       weakened: events.filter((event) => event.weakened === true).length
-    }
+    },
+    warnings
   };
 }
 
@@ -1064,40 +1234,60 @@ function displayValue(value) {
   return JSON.stringify(value);
 }
 
+function escapeControlChars(text) {
+  if (typeof text !== "string") text = String(text);
+  return text.replace(/[\u0000-\u001F\u007F\u0080-\u009F]/g, (ch) => {
+    const code = ch.charCodeAt(0);
+    return `\\u${code.toString(16).toUpperCase().padStart(4, "0")}`;
+  });
+}
+
 export function formatAuditLogText(result) {
   const lines = [
-    `Repository: ${result.repo}`,
-    `Branch: ${result.branch}`,
-    `Tip: ${result.head}`,
-    `Range: ${result.since ?? "-"} .. ${result.until ?? "-"}`,
-    `As of: ${result.asOf}`,
-    "",
-    "Events (newest first):"
+    `Repository: ${escapeControlChars(result.repo)}`,
+    `Branch: ${escapeControlChars(result.branch)}`,
+    `Tip: ${escapeControlChars(result.head)}`,
+    `Range: ${escapeControlChars(result.since ?? "-")} .. ${escapeControlChars(result.until ?? "-")}`,
+    `As of: ${escapeControlChars(result.asOf)}`,
+    ""
   ];
+  // Warnings come right after the header, before anything that may be incomplete.
+  if (result.warnings && result.warnings.length > 0) {
+    lines.push("Warnings:");
+    for (const warning of result.warnings) {
+      lines.push(`  - ${escapeControlChars(warning)}`);
+    }
+    lines.push("");
+  }
+  lines.push("Events (newest first):");
 
   if (result.events.length === 0) {
     lines.push("none");
   } else {
     for (const event of result.events) {
       const marker = event.weakened === true ? " [WEAKENED]" : "";
-      const message = event.message ? ` (${event.message})` : "";
+      const message = event.message ? ` (${escapeControlChars(event.message)})` : "";
       const commitShort = event.commit ? event.commit.slice(0, 7) : "-";
       lines.push(
-        `${event.date} ${commitShort} ${event.author} ${event.kind} ` +
-          `${event.key || "-"} ${displayValue(event.before)} -> ${displayValue(event.after)}${marker}${message}`
+        `${event.date} ${commitShort} ${escapeControlChars(event.author)} ${escapeControlChars(event.kind)} ` +
+          `${escapeControlChars(event.key || "-")} ${escapeControlChars(displayValue(event.before))} -> ${escapeControlChars(displayValue(event.after))}${marker}${message}`
       );
     }
   }
 
   lines.push("", "Current exceptions:");
-  if (result.current.exceptions.length === 0) {
-    lines.push("none");
+  if (result.current.exceptions === null || result.current.exceptions.length === 0) {
+    if (result.current.exceptions === null) {
+      lines.push("unknown (tip does not parse)");
+    } else {
+      lines.push("none");
+    }
   } else {
     lines.push("RULE | TARGET | REASON | OWNER | EXPIRES | STATUS | ADDED");
     for (const entry of result.current.exceptions) {
       lines.push(
-        `${entry.rule} | ${entry.target} | ${entry.reason ?? "-"} | ${entry.owner ?? "-"} | ` +
-          `${entry.expires ?? "-"} | ${entry.status} | ${entry.added ? entry.added.commit.slice(0, 7) : "-"}`
+        `${escapeControlChars(entry.rule)} | ${escapeControlChars(entry.target)} | ${escapeControlChars(entry.reason ?? "-")} | ${escapeControlChars(entry.owner ?? "-")} | ` +
+          `${escapeControlChars(entry.expires ?? "-")} | ${escapeControlChars(entry.status)} | ${escapeControlChars(entry.added ? entry.added.commit.slice(0, 7) : "-")}`
       );
     }
   }
@@ -1138,6 +1328,12 @@ export function formatAuditLogCsv(result) {
       event.after === undefined ? "" : JSON.stringify(event.after),
       event.message === undefined ? "" : event.message
     ]);
+  }
+  // Add warning rows
+  if (result.warnings && result.warnings.length > 0) {
+    for (const warning of result.warnings) {
+      rows.push(["", "", "", "", "", "warning", "", "", "", "", "", warning]);
+    }
   }
   return rows.map((row) => row.map(csvCell).join(",")).join("\n");
 }
