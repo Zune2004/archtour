@@ -150,5 +150,6 @@ It runs completely offline in CI and is 100% MIT open-source. Try `npx archtour 
 | PR override resolution via label and `/archtour override` | `tools/override.mjs`, `tests/action.test.mjs` | yes (verified in tests) |
 | GitHub Action CI/CD gate with default `mode: check` | `action.yml` | yes (verified in tests/action.test.mjs) |
 | Public repository visibility on GitHub | GitHub repo settings | yes (public since 2026-11-16) |
-| Published npm package | `npm view archtour` | yes (0.3.0 on npm since 2026-11-20) |
+| Policy change log with PR override cross-check (`archtour policy-log`) | `tools/policy-log.mjs`, `tests/policy-log*.test.mjs`, `tests/review-15*.test.mjs`, `tests/review-16a.test.mjs` | yes (verified in tests and honest reviews 15-16) |
+| Published npm package | `npm view archtour` | yes (on npm since 2026-11-20; 0.6.0 published 2026-12-01) |
 | Automated test suite passing | `npm test` | yes (verified) |

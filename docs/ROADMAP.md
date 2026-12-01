@@ -33,6 +33,10 @@ Archtour is **one required check that blocks breaking database and API contract 
 - **0.5.0 (2026-11-27):** folder import-boundary rules through dependency-cruiser output (`--import depcruise:<file>`,
   owner decision Q34); a PR that changes an imported tool's config or known-violations file gets a soft
   `linter-config-changed` finding and needs a human; long `--json` output is no longer cut off on Linux and macOS.
+- **0.6.0 (2026-12-01):** `archtour policy-log` (experimental): a policy change log from git history (exceptions,
+  rules, extends, baseline; `weakened` exactly as `check` judges loosening), PR overrides from the Archtour PR comment
+  checked against the approver's own comment, and warnings whenever the log may be incomplete. Reviewed twice (review
+  15 and 16) before release.
 
 ### What is explicitly NOT planned
 - **Module and import-boundary rules:** No language-level layer or import graph linting (TypeScript, JavaScript, Python, Go, Java, C#). Use existing specialized tools instead:
@@ -43,8 +47,6 @@ Archtour is **one required check that blocks breaking database and API contract 
 - **More infrastructure rules:** No competition with broad IaC scanners (Checkov, Trivy, kube-linter, Conftest/OPA). Archtour stays focused on contract safety and high-severity destructive changes.
 
 ### Next
-- **Override/audit log export** (owner choice 2026-11-28): who overrode or excepted which finding, why and when, as
-  JSON or CSV for sign-off reviews.
 - **Then:** publishing the measured precision; a clickable demo repository.
 - policy-log adoption test (owner, 01-12): continue if by 2026-12-15 at least 2 of 5 platform/security engineers would run it monthly and name who receives it, or anyone outside the owner opens an issue or PR about it; freeze (no new features) if none; deprecate in 0.7 if `check` itself has no external user by 2026-12-31.
 
