@@ -46,6 +46,7 @@ Archtour is **one required check that blocks breaking database and API contract 
 - **Override/audit log export** (owner choice 2026-11-28): who overrode or excepted which finding, why and when, as
   JSON or CSV for sign-off reviews.
 - **Then:** publishing the measured precision; a clickable demo repository.
+- policy-log adoption test (owner, 01-12): continue if by 2026-12-15 at least 2 of 5 platform/security engineers would run it monthly and name who receives it, or anyone outside the owner opens an issue or PR about it; freeze (no new features) if none; deprecate in 0.7 if `check` itself has no external user by 2026-12-31.
 
 ---
 

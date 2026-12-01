@@ -33,7 +33,7 @@ import {
   matchGlob
 } from "./rules.mjs";
 import { auditHistory } from "./history.mjs";
-import { auditLog, formatAuditLogText, formatAuditLogCsv } from "./audit-log.mjs";
+import { auditLog, formatAuditLogText, formatAuditLogCsv } from "./policy-log.mjs";
 import { setSettings } from "./settings.mjs";
 import { helmAvailable, loadHelmConfig } from "./helm-render.mjs";
 import { loadImportedFindings, SUPPORTED_TOOLS, LINTER_CONFIG_FILES } from "./import.mjs";
@@ -1404,7 +1404,7 @@ function printUsage() {
   console.log("  check [<base> <head>]        Architecture guardrails for a change (the CI gate)");
   console.log("  baseline [<dir>]             Lock in current architecture debt counts");
   console.log("  audit-history [<repoDir>]    Audit violations across git commit history");
-  console.log("  audit-log [<repoDir>]        Audit policy changes (exceptions, rules, baseline) across git history");
+  console.log("  policy-log [<repoDir>]        Audit policy changes (exceptions, rules, baseline) across git history");
   console.log("  facts [<dir>|<file>]         Show normalized architecture facts");
   console.log("  changes <baseDir> <headDir>  Show architecture change events between two directories");
   console.log("  scan [<dir>]                 List architecture sources and write a spec JSON");
@@ -1501,7 +1501,7 @@ function printAuditHistoryHelp() {
 }
 
 function printAuditLogHelp() {
-  console.log("usage: archtour audit-log [<repoDir>] [--branch <ref>] [--since <date>] [--until <date>] [--max-commits <n>] [--as-of <YYYY-MM-DD>] [--pr-comments <file>] [--bot-login <login>] [--json | --csv] [--out <file>]");
+  console.log("usage: archtour policy-log [<repoDir>] [--branch <ref>] [--since <date>] [--until <date>] [--max-commits <n>] [--as-of <YYYY-MM-DD>] [--pr-comments <file>] [--bot-login <login>] [--json | --csv] [--out <file>]");
   console.log("");
   console.log("Audit every change to the Archtour policy (.archtour/ exceptions, rules, baseline) from git history.");
   console.log("");
@@ -1546,7 +1546,7 @@ function isHelpRequest(cmd, rest, opts) {
   return rest[0] === "help";
 }
 
-const COMMANDS = new Set(["check", "baseline", "audit-history", "audit-log", "facts", "changes", "scan", "help", "version"]);
+const COMMANDS = new Set(["check", "baseline", "audit-history", "policy-log", "facts", "changes", "scan", "help", "version"]);
 
 // Only names the command in an unknown-option error; the command itself is always the first argument.
 function detectCommand(argv) {
@@ -1575,7 +1575,7 @@ async function main() {
     if (helpTarget === "facts") { printFactsHelp(); return; }
     if (helpTarget === "changes") { printChangesHelp(); return; }
     if (helpTarget === "audit-history") { printAuditHistoryHelp(); return; }
-    if (helpTarget === "audit-log") { printAuditLogHelp(); return; }
+    if (helpTarget === "policy-log") { printAuditLogHelp(); return; }
     if (helpTarget === "scan") { printScanHelp(); return; }
     printUsage();
     return;
@@ -1620,8 +1620,8 @@ async function main() {
   else if (cmd === "facts") await handleFactsCommand(input, opts);
   else if (cmd === "changes") await handleChangesCommand(opts._[0], opts._[1], opts);
   else if (cmd === "audit-history") await handleAuditHistoryCommand(input, opts);
-  else if (cmd === "audit-log") await handleAuditLogCommand(input, opts);
-  else die("usage: archtour <check|baseline|audit-history|audit-log|facts|changes|scan> [options]  (run 'archtour help')");
+  else if (cmd === "policy-log") await handleAuditLogCommand(input, opts);
+  else die("usage: archtour <check|baseline|audit-history|policy-log|facts|changes|scan> [options]  (run 'archtour help')");
 }
 
 function handleError(err) {

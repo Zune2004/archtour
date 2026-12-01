@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 
-import { formatAuditLogText } from "../tools/audit-log.mjs";
+import { formatAuditLogText } from "../tools/policy-log.mjs";
 
 const CLI = path.resolve("tools/cli.mjs");
 
@@ -67,14 +67,14 @@ function runCli(args) {
 }
 
 function auditJson(dir, extra = []) {
-  const result = runCli(["audit-log", dir, "--json", ...extra]);
-  assert.equal(result.status, 0, `audit-log failed: ${result.stderr}`);
+  const result = runCli(["policy-log", dir, "--json", ...extra]);
+  assert.equal(result.status, 0, `policy-log failed: ${result.stderr}`);
   return JSON.parse(result.stdout);
 }
 
 function auditText(dir, extra = []) {
-  const result = runCli(["audit-log", dir, ...extra]);
-  assert.equal(result.status, 0, `audit-log failed: ${result.stderr}`);
+  const result = runCli(["policy-log", dir, ...extra]);
+  assert.equal(result.status, 0, `policy-log failed: ${result.stderr}`);
   return result.stdout;
 }
 
@@ -143,7 +143,7 @@ function writeJsonFile(dir, name, value) {
 // Example 1 (F1): a policy in a subfolder gives the same log as at the root
 // ============================================================
 
-test("example 1 - F1: audit-log <repo>/services/api matches the same history at the root", async () => {
+test("example 1 - F1: policy-log <repo>/services/api matches the same history at the root", async () => {
   await withRepo("review16a-f1-root-", async (rootDir) => {
     await withRepo("review16a-f1-sub-", async (subDir) => {
       writeFile(rootDir, ".archtour/exceptions.yml", exceptionsFile("2025-12-31"));

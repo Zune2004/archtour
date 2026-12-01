@@ -79,29 +79,29 @@ function baseEvent(sha, date, subject) {
 }
 
 function prOverrideEvents(result) {
-  assert.equal(result.status, 0, `audit-log --pr-comments failed: ${result.stderr}`);
+  assert.equal(result.status, 0, `policy-log --pr-comments failed: ${result.stderr}`);
   const doc = JSON.parse(result.stdout);
   return doc.events.filter((e) => e.kind === "pr-override");
 }
 
 function prOverrideTruncatedEvents(result) {
-  assert.equal(result.status, 0, `audit-log --pr-comments failed: ${result.stderr}`);
+  assert.equal(result.status, 0, `policy-log --pr-comments failed: ${result.stderr}`);
   const doc = JSON.parse(result.stdout);
   return doc.events.filter((e) => e.kind === "pr-override-truncated");
 }
 
 function parseErrorEvents(result) {
-  assert.equal(result.status, 0, `audit-log --pr-comments failed: ${result.stderr}`);
+  assert.equal(result.status, 0, `policy-log --pr-comments failed: ${result.stderr}`);
   const doc = JSON.parse(result.stdout);
   return doc.events.filter((e) => e.kind === "parse-error");
 }
 
 function allEvents(result) {
-  assert.equal(result.status, 0, `audit-log --pr-comments failed: ${result.stderr}`);
+  assert.equal(result.status, 0, `policy-log --pr-comments failed: ${result.stderr}`);
   return JSON.parse(result.stdout).events;
 }
 
-const FIXTURE_DIR = "tests/fixtures/audit-log";
+const FIXTURE_DIR = "tests/fixtures/policy-log";
 
 // The headSha from comments-single.json fixture
 const FIXTURE_HEAD_SHA = "1111111111111111111111111111111111111112";
@@ -354,12 +354,12 @@ test("example 1d: report above 60,000 characters with override - record survives
 // ============================================================
 
 test("example 2a: reads single JSON array of comments", async () => {
-  await withRepo("audit-log-2a-", async (dir) => {
+  await withRepo("policy-log-2a-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", path.join(FIXTURE_DIR, "comments-single.json"),
       "--json"
     ]);
@@ -378,12 +378,12 @@ test("example 2a: reads single JSON array of comments", async () => {
 });
 
 test("example 2b: reads concatenated JSON arrays (gh api --paginate without --slurp)", async () => {
-  await withRepo("audit-log-2b-", async (dir) => {
+  await withRepo("policy-log-2b-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", path.join(FIXTURE_DIR, "comments-paginated.json"),
       "--json"
     ]);
@@ -399,12 +399,12 @@ test("example 2b: reads concatenated JSON arrays (gh api --paginate without --sl
 });
 
 test("example 2c: reads array of arrays (gh api --paginate --slurp)", async () => {
-  await withRepo("audit-log-2c-", async (dir) => {
+  await withRepo("policy-log-2c-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", path.join(FIXTURE_DIR, "comments-slurped.json"),
       "--json"
     ]);
@@ -417,12 +417,12 @@ test("example 2c: reads array of arrays (gh api --paginate --slurp)", async () =
 });
 
 test("example 2d: ignores non-bot comments even with copied record", async () => {
-  await withRepo("audit-log-2d-", async (dir) => {
+  await withRepo("policy-log-2d-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", path.join(FIXTURE_DIR, "comments-single.json"),
       "--json"
     ]);
@@ -435,12 +435,12 @@ test("example 2d: ignores non-bot comments even with copied record", async () =>
 });
 
 test("example 2e: ignores bot comments without guardrails marker", async () => {
-  await withRepo("audit-log-2e-", async (dir) => {
+  await withRepo("policy-log-2e-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", path.join(FIXTURE_DIR, "comments-single.json"),
       "--json"
     ]);
@@ -453,12 +453,12 @@ test("example 2e: ignores bot comments without guardrails marker", async () => {
 });
 
 test("example 2f: custom bot login via --bot-login", async () => {
-  await withRepo("audit-log-2f-", async (dir) => {
+  await withRepo("policy-log-2f-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", path.join(FIXTURE_DIR, "comments-single.json"),
       "--bot-login", "custom-archtour[bot]",
       "--json"
@@ -476,12 +476,12 @@ test("example 2f: custom bot login via --bot-login", async () => {
 // ============================================================
 
 test("example 3a: each override becomes a pr-override event with correct fields", async () => {
-  await withRepo("audit-log-3a-", async (dir) => {
+  await withRepo("policy-log-3a-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", path.join(FIXTURE_DIR, "comments-single.json"),
       "--json"
     ]);
@@ -510,13 +510,13 @@ test("example 3a: each override becomes a pr-override event with correct fields"
 });
 
 test("example 3b: deduplicates identical overrides (same PR, ruleId, entityId, commit)", async () => {
-  await withRepo("audit-log-3b-", async (dir) => {
+  await withRepo("policy-log-3b-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     // comments-single.json has two comments with the same override (comment 1 and 2)
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", path.join(FIXTURE_DIR, "comments-single.json"),
       "--json"
     ]);
@@ -527,12 +527,12 @@ test("example 3b: deduplicates identical overrides (same PR, ruleId, entityId, c
 });
 
 test("example 3c: truncated record adds pr-override-truncated event", async () => {
-  await withRepo("audit-log-3c-", async (dir) => {
+  await withRepo("policy-log-3c-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", path.join(FIXTURE_DIR, "comments-truncated.json"),
       "--json"
     ]);
@@ -553,13 +553,13 @@ test("example 3c: truncated record adds pr-override-truncated event", async () =
 });
 
 test("example 3d: override without sha in entry uses headSha from record", async () => {
-  await withRepo("audit-log-3d-", async (dir) => {
+  await withRepo("policy-log-3d-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     // The fixture comments use headSha in the record, not individual sha in entries
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", path.join(FIXTURE_DIR, "comments-single.json"),
       "--json"
     ]);
@@ -572,12 +572,12 @@ test("example 3d: override without sha in entry uses headSha from record", async
 });
 
 test("example 3e: override without headSha or entry sha uses empty string", async () => {
-  await withRepo("audit-log-3e-", async (dir) => {
+  await withRepo("policy-log-3e-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     // Create a fixture without headSha
-    const tmpFile = fs.mkdtempSync(path.join(os.tmpdir(), "audit-log-nohash-"));
+    const tmpFile = fs.mkdtempSync(path.join(os.tmpdir(), "policy-log-nohash-"));
     try {
       const comment = [{
         html_url: "https://github.com/acme/app/pull/99#issuecomment-9900",
@@ -590,7 +590,7 @@ test("example 3e: override without headSha or entry sha uses empty string", asyn
       fs.writeFileSync(path.join(tmpFile, "comments.json"), JSON.stringify(comment));
 
       const result = runCli([
-        "audit-log", dir,
+        "policy-log", dir,
         "--pr-comments", path.join(tmpFile, "comments.json"),
         "--json"
       ]);
@@ -609,7 +609,7 @@ test("example 3e: override without headSha or entry sha uses empty string", asyn
 // ============================================================
 
 test("example 4a: pr-override events merge with git events, newest first by date", async () => {
-  await withRepo("audit-log-merge-", async (dir) => {
+  await withRepo("policy-log-merge-", async (dir) => {
     // Create a git history with an exception
     writeFile(dir, ".archtour/exceptions.yml", `exceptions:
   - rule: no-privileged-containers
@@ -624,7 +624,7 @@ test("example 4a: pr-override events merge with git events, newest first by date
     const prCommentsFile = path.join(FIXTURE_DIR, "comments-single.json");
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", prCommentsFile,
       "--json"
     ]);
@@ -640,7 +640,7 @@ test("example 4a: pr-override events merge with git events, newest first by date
 });
 
 test("example 4b: ties keep git events first", async () => {
-  await withRepo("audit-log-tie-", async (dir) => {
+  await withRepo("policy-log-tie-", async (dir) => {
     // Create a git commit at the same date as the PR comment
     writeFile(dir, ".archtour/exceptions.yml", `exceptions:
   - rule: no-privileged-containers
@@ -655,7 +655,7 @@ test("example 4b: ties keep git events first", async () => {
     const prCommentsFile = path.join(FIXTURE_DIR, "comments-single.json");
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", prCommentsFile,
       "--json"
     ]);
@@ -668,7 +668,7 @@ test("example 4b: ties keep git events first", async () => {
 });
 
 test("example 4c: --since/--until filters PR override events like commits", async () => {
-  await withRepo("audit-log-since-", async (dir) => {
+  await withRepo("policy-log-since-", async (dir) => {
     writeFile(dir, ".archtour/exceptions.yml", `exceptions:
   - rule: no-privileged-containers
     target: service:db
@@ -683,7 +683,7 @@ test("example 4c: --since/--until filters PR override events like commits", asyn
 
     // --since after the PR override date should exclude it but keep git commit
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", prCommentsFile,
       "--since", "2026-01-16",
       "--json"
@@ -698,7 +698,7 @@ test("example 4c: --since/--until filters PR override events like commits", asyn
 });
 
 test("example 4d: --max-commits does not limit PR override events", async () => {
-  await withRepo("audit-log-maxcommits-", async (dir) => {
+  await withRepo("policy-log-maxcommits-", async (dir) => {
     // Create many git commits with different exceptions
     for (let i = 1; i <= 5; i++) {
       writeFile(dir, `.archtour/exceptions.yml`, `exceptions:
@@ -715,7 +715,7 @@ test("example 4d: --max-commits does not limit PR override events", async () => 
 
     // --max-commits 2 should only limit git events, not PR overrides
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", prCommentsFile,
       "--max-commits", "2",
       "--json"
@@ -732,7 +732,7 @@ test("example 4d: --max-commits does not limit PR override events", async () => 
 });
 
 test("example 4e: pr-override events count in summary.byKind and summary.weakened", async () => {
-  await withRepo("audit-log-summary-", async (dir) => {
+  await withRepo("policy-log-summary-", async (dir) => {
     writeFile(dir, ".archtour/exceptions.yml", `exceptions:
   - rule: no-privileged-containers
     target: service:db
@@ -745,7 +745,7 @@ test("example 4e: pr-override events count in summary.byKind and summary.weakene
     const prCommentsFile = path.join(FIXTURE_DIR, "comments-single.json");
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", prCommentsFile,
       "--json"
     ]);
@@ -757,7 +757,7 @@ test("example 4e: pr-override events count in summary.byKind and summary.weakene
 });
 
 test("example 4f: pr-override events appear in text report and CSV", async () => {
-  await withRepo("audit-log-textcsv-", async (dir) => {
+  await withRepo("policy-log-textcsv-", async (dir) => {
     writeFile(dir, ".archtour/exceptions.yml", `exceptions:
   - rule: no-privileged-containers
     target: service:db
@@ -771,7 +771,7 @@ test("example 4f: pr-override events appear in text report and CSV", async () =>
 
     // Text report
     const textResult = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", prCommentsFile
     ]);
     assert.match(textResult.stdout, /pr-override/);
@@ -779,7 +779,7 @@ test("example 4f: pr-override events appear in text report and CSV", async () =>
 
     // CSV report
     const csvResult = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", prCommentsFile,
       "--csv"
     ]);
@@ -793,12 +793,12 @@ test("example 4f: pr-override events appear in text report and CSV", async () =>
 // ============================================================
 
 test("example 5a: missing --pr-comments file exits 3 with one stderr line", async () => {
-  await withRepo("audit-log-5a-", async (dir) => {
+  await withRepo("policy-log-5a-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", "/nonexistent/path/comments.json",
       "--json"
     ]);
@@ -809,15 +809,15 @@ test("example 5a: missing --pr-comments file exits 3 with one stderr line", asyn
 });
 
 test("example 5b: non-JSON --pr-comments file exits 3", async () => {
-  await withRepo("audit-log-5b-", async (dir) => {
+  await withRepo("policy-log-5b-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
-    const tmpFile = fs.mkdtempSync(path.join(os.tmpdir(), "audit-log-badjson-"));
+    const tmpFile = fs.mkdtempSync(path.join(os.tmpdir(), "policy-log-badjson-"));
     try {
       fs.writeFileSync(path.join(tmpFile, "comments.txt"), "not json at all");
       const result = runCli([
-        "audit-log", dir,
+        "policy-log", dir,
         "--pr-comments", path.join(tmpFile, "comments.txt"),
         "--json"
       ]);
@@ -831,15 +831,15 @@ test("example 5b: non-JSON --pr-comments file exits 3", async () => {
 });
 
 test("example 5c: top-level not an array exits 3", async () => {
-  await withRepo("audit-log-5c-", async (dir) => {
+  await withRepo("policy-log-5c-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
-    const tmpFile = fs.mkdtempSync(path.join(os.tmpdir(), "audit-log-notarray-"));
+    const tmpFile = fs.mkdtempSync(path.join(os.tmpdir(), "policy-log-notarray-"));
     try {
       fs.writeFileSync(path.join(tmpFile, "comments.json"), '{"foo": "bar"}');
       const result = runCli([
-        "audit-log", dir,
+        "policy-log", dir,
         "--pr-comments", path.join(tmpFile, "comments.json"),
         "--json"
       ]);
@@ -853,15 +853,15 @@ test("example 5c: top-level not an array exits 3", async () => {
 });
 
 test("example 5d: empty file exits 3", async () => {
-  await withRepo("audit-log-5d-", async (dir) => {
+  await withRepo("policy-log-5d-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
-    const tmpFile = fs.mkdtempSync(path.join(os.tmpdir(), "audit-log-empty-"));
+    const tmpFile = fs.mkdtempSync(path.join(os.tmpdir(), "policy-log-empty-"));
     try {
       fs.writeFileSync(path.join(tmpFile, "comments.json"), "");
       const result = runCli([
-        "audit-log", dir,
+        "policy-log", dir,
         "--pr-comments", path.join(tmpFile, "comments.json"),
         "--json"
       ]);
@@ -875,12 +875,12 @@ test("example 5d: empty file exits 3", async () => {
 });
 
 test("example 5e: bot comment with broken record produces parse-error event but continues", async () => {
-  await withRepo("audit-log-5e-", async (dir) => {
+  await withRepo("policy-log-5e-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", path.join(FIXTURE_DIR, "comments-broken.json"),
       "--json"
     ]);
@@ -907,7 +907,7 @@ test("example 5e: bot comment with broken record produces parse-error event but 
 // ============================================================
 
 test("example 6: without --pr-comments output matches T-134 exactly", async () => {
-  await withRepo("audit-log-nopr-", async (dir) => {
+  await withRepo("policy-log-nopr-", async (dir) => {
     writeFile(dir, ".archtour/exceptions.yml", `exceptions:
   - rule: no-privileged-containers
     target: service:db
@@ -918,13 +918,13 @@ test("example 6: without --pr-comments output matches T-134 exactly", async () =
     commitAll(dir, { message: "add exception", date: "2024-01-01T00:00:00+0000" });
 
     // Run without --pr-comments
-    const resultWithout = runCli(["audit-log", dir, "--json"]);
+    const resultWithout = runCli(["policy-log", dir, "--json"]);
 
     // Run with --pr-comments pointing to empty array
-    const tmpFile = fs.mkdtempSync(path.join(os.tmpdir(), "audit-log-emptyarr-"));
+    const tmpFile = fs.mkdtempSync(path.join(os.tmpdir(), "policy-log-emptyarr-"));
     try {
       fs.writeFileSync(path.join(tmpFile, "empty.json"), "[]");
-      const resultWithEmpty = runCli(["audit-log", dir, "--pr-comments", path.join(tmpFile, "empty.json"), "--json"]);
+      const resultWithEmpty = runCli(["policy-log", dir, "--pr-comments", path.join(tmpFile, "empty.json"), "--json"]);
 
       // Both should produce identical events (no PR overrides)
       const docWithout = JSON.parse(resultWithout.stdout);
@@ -1021,11 +1021,11 @@ services:
 });
 
 test("override with reason starting with = works in CSV (formula injection protection on message field)", async () => {
-  await withRepo("audit-log-csv-formula-", async (dir) => {
+  await withRepo("policy-log-csv-formula-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
-    const tmpFile = fs.mkdtempSync(path.join(os.tmpdir(), "audit-log-csv-formula-"));
+    const tmpFile = fs.mkdtempSync(path.join(os.tmpdir(), "policy-log-csv-formula-"));
     try {
       const comment = [{
         html_url: "https://github.com/acme/app/pull/100#issuecomment-10000",
@@ -1038,7 +1038,7 @@ test("override with reason starting with = works in CSV (formula injection prote
       fs.writeFileSync(path.join(tmpFile, "comments.json"), JSON.stringify(comment));
 
       const result = runCli([
-        "audit-log", dir,
+        "policy-log", dir,
         "--pr-comments", path.join(tmpFile, "comments.json"),
         "--csv"
       ]);
@@ -1058,12 +1058,12 @@ test("override with reason starting with = works in CSV (formula injection prote
 });
 
 test("comments-broken.json: first comment valid, second has broken record - both handled correctly", async () => {
-  await withRepo("audit-log-broken-", async (dir) => {
+  await withRepo("policy-log-broken-", async (dir) => {
     writeFile(dir, "README.md", "test\n");
     commitAll(dir, { message: "initial", date: "2024-01-01T00:00:00+0000" });
 
     const result = runCli([
-      "audit-log", dir,
+      "policy-log", dir,
       "--pr-comments", path.join(FIXTURE_DIR, "comments-broken.json"),
       "--json"
     ]);
@@ -1106,8 +1106,8 @@ test("the override record line stays at most 20,000 characters and says how many
 });
 
 // Orchestrator (T-135 review): the last record line in a bot comment wins; an earlier one cannot stand in for it.
-test("audit-log reads the last override record line of a bot comment", async () => {
-  await withRepo("archtour-audit-log-lastrecord-", async (dir) => {
+test("policy-log reads the last override record line of a bot comment", async () => {
+  await withRepo("archtour-policy-log-lastrecord-", async (dir) => {
     writeFile(dir, "README.md", "x\n");
     commitAll(dir, { message: "init", date: "2024-01-01T00:00:00+0000" });
     const enc = (o) => Buffer.from(JSON.stringify(o), "utf8").toString("base64url");
@@ -1123,7 +1123,7 @@ test("audit-log reads the last override record line of a bot comment", async () 
     }];
     const file = path.join(dir, "comments.json");
     fs.writeFileSync(file, JSON.stringify(comments), "utf8");
-    const r = runCli(["audit-log", dir, "--pr-comments", file, "--json"]);
+    const r = runCli(["policy-log", dir, "--pr-comments", file, "--json"]);
     assert.strictEqual(r.status, 0, r.stderr);
     const events = JSON.parse(r.stdout).events.filter((e) => e.kind === "pr-override");
     assert.deepStrictEqual(events.map((e) => [e.key, e.author, e.subject]), [["real e", "alice", "PR #7"]]);

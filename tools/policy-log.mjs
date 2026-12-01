@@ -1040,8 +1040,8 @@ export async function auditLog(repoDir = ".", opts = {}) {
     // Build diffPolicy result for this commit by writing both .archtour trees to temp folders.
     let looseningEntries = [];
     let diffPolicyError = null;
-    const parentDir = fs.mkdtempSync(path.join(os.tmpdir(), "archtour-audit-parent-"));
-    const commitDir = fs.mkdtempSync(path.join(os.tmpdir(), "archtour-audit-commit-"));
+    const parentDir = fs.mkdtempSync(path.join(os.tmpdir(), "archtour-policy-log-parent-"));
+    const commitDir = fs.mkdtempSync(path.join(os.tmpdir(), "archtour-policy-log-commit-"));
     let parentHasArchtour = false;
     try {
       if (parent) {

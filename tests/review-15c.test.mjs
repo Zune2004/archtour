@@ -69,7 +69,7 @@ function runCli(args) {
 }
 
 function prOverrideEvents(result) {
-  assert.equal(result.status, 0, `audit-log --pr-comments failed: ${result.stderr}`);
+  assert.equal(result.status, 0, `policy-log --pr-comments failed: ${result.stderr}`);
   const doc = JSON.parse(result.stdout);
   return doc.events.filter((e) => e.kind === "pr-override");
 }
@@ -171,7 +171,7 @@ test("example 1a: matched - unedited approver comment with correct rule and sha"
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile, "--json"]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile, "--json"]);
     const events = prOverrideEvents(result);
     assert.equal(events.length, 1);
     const ev = events[0];
@@ -193,7 +193,7 @@ test("example 1b: edited - only edited approver comment exists", async () => {
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile, "--json"]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile, "--json"]);
     const events = prOverrideEvents(result);
     assert.equal(events.length, 1);
     const ev = events[0];
@@ -212,7 +212,7 @@ test("example 1c: no-comment - no approver comment at all", async () => {
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile, "--json"]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile, "--json"]);
     const events = prOverrideEvents(result);
     assert.equal(events.length, 1);
     const ev = events[0];
@@ -234,7 +234,7 @@ test("example 1d: comment by another user (not the approver)", async () => {
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile, "--json"]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile, "--json"]);
     const events = prOverrideEvents(result);
     assert.equal(events.length, 1);
     const ev = events[0];
@@ -256,7 +256,7 @@ test("example 1e: comment by Bot-type user with the right login (should not matc
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile, "--json"]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile, "--json"]);
     const events = prOverrideEvents(result);
     assert.equal(events.length, 1);
     const ev = events[0];
@@ -285,7 +285,7 @@ test("example 1f: right comment on another PR (different issue_url)", async () =
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile, "--json"]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile, "--json"]);
     const events = prOverrideEvents(result);
     assert.equal(events.length, 1);
     const ev = events[0];
@@ -307,7 +307,7 @@ test("example 1g: short SHA in comment (not full 40-char SHA)", async () => {
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile, "--json"]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile, "--json"]);
     const events = prOverrideEvents(result);
     assert.equal(events.length, 1);
     const ev = events[0];
@@ -333,7 +333,7 @@ test("example 1h: comment created after override timestamp", async () => {
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile, "--json"]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile, "--json"]);
     const events = prOverrideEvents(result);
     assert.equal(events.length, 1);
     const ev = events[0];
@@ -355,7 +355,7 @@ test("example 1i: comma-separated rule list covering the event's rule", async ()
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile, "--json"]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile, "--json"]);
     const events = prOverrideEvents(result);
     assert.equal(events.length, 1);
     const ev = events[0];
@@ -378,7 +378,7 @@ test("text report: unmatched override gets [UNVERIFIED] marker", async () => {
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile]);
     assert.equal(result.status, 0);
     const overrideLines = result.stdout.split("\n").filter((line) => / pr-override /.test(line));
     assert.equal(overrideLines.length, 1);
@@ -398,7 +398,7 @@ test("text report: matched override does NOT get [UNVERIFIED] marker", async () 
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile]);
     assert.equal(result.status, 0);
     const overrideLines = result.stdout.split("\n").filter((line) => / pr-override /.test(line));
     assert.equal(overrideLines.length, 1);
@@ -436,7 +436,7 @@ test("summary.prComments.unverified counts unmatched overrides", async () => {
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile, "--json"]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile, "--json"]);
     assert.equal(result.status, 0);
     const doc = JSON.parse(result.stdout);
     assert.equal(doc.summary.prComments.unverified, 1);
@@ -455,7 +455,7 @@ test("CSV: has verified and approval columns at the end", async () => {
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile, "--csv"]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile, "--csv"]);
     assert.equal(result.status, 0);
     const lines = result.stdout.trim().split("\n");
     const header = lines[0].split(",");
@@ -479,7 +479,7 @@ test("CSV: non-pr-override events have empty verified and approval columns", asy
 `);
     commitAll(repoDir, { message: "add exception", date: "2024-01-01T00:00:00+0000" });
 
-    const result = runCli(["audit-log", repoDir, "--csv"]);
+    const result = runCli(["policy-log", repoDir, "--csv"]);
     assert.equal(result.status, 0);
     const lines = result.stdout.trim().split("\n");
     const header = lines[0].split(",");
@@ -533,7 +533,7 @@ test("prefers unedited match over edited, then earliest created_at", async () =>
 
     const commentsFile = writeCommentsFile(repoDir, comments);
 
-    const result = runCli(["audit-log", repoDir, "--pr-comments", commentsFile, "--json"]);
+    const result = runCli(["policy-log", repoDir, "--pr-comments", commentsFile, "--json"]);
     const events = prOverrideEvents(result);
     assert.equal(events.length, 1);
     const ev = events[0];

@@ -118,9 +118,9 @@ Audit architectural violations across git commit history.
 
 ---
 
-## audit-log
+## policy-log
 
-Audit every change to the Archtour policy from git history, and optionally include PR overrides from exported PR comments. A commit is walked when it changes anything under `.archtour/` (not only the exceptions, rules and baseline files; `extends` files and `.archtour/helm.yml` count too), and a change is `weakened` exactly when `archtour check` reports it as policy loosening for the same change.
+Audit every change to the Archtour policy from git history, and optionally include PR overrides from exported PR comments. A commit is walked when it changes anything under `.archtour/` (not only the exceptions, rules and baseline files; `extends` files and `.archtour/helm.yml` count too), and a change is `weakened` exactly when `archtour check` reports it as policy loosening for the same change (anything that is not a pure level tightening needs an owner's approval).
 
 | Option | What it does |
 |--------|--------------|
@@ -188,8 +188,11 @@ Audit every change to the Archtour policy from git history, and optionally inclu
 - `<file> at the branch tip does not parse; current exceptions are unknown` (exceptions) or `<file> at the branch tip does not parse`
 - `no Archtour PR comments from <bot-login> in <file> (<n> comments read); check --bot-login`
 - `<sha> .archtour/ is not a valid policy for check (<reason>); weakening for this commit is judged from file changes only`
+- `extends "<path>" is outside .archtour/; changes to that file are not in this log`
 
 With `--pr-comments`, `summary.prComments` is `{read, botComments, records, unverified}`, where `unverified` is the number of `pr-override` events not backed by a matching approver comment. If the exceptions file at the tip does not parse, `current.exceptions` is `null`, not `[]`.
+
+A policy in a subfolder works: `archtour policy-log services/api`.
 
 ### CSV Output
 
@@ -204,11 +207,11 @@ The last two columns (`verified`, `approval`) are filled for `pr-override` event
 |------|------|-----|----------|
 | `exception-added` | New exception | `<rule> <target>` | `true` |
 | `exception-removed` | Exception removed | `<rule> <target>` | `false` |
-| `exception-changed` | reason/owner/expires changed | `<rule> <target>` | `true` if expires moved later or removed |
-| `rule-added` | New rule | `ruleId` | `true` if its level is weaker than the inherited policy (`level: "off"` on a pack rule), otherwise `false` |
-| `rule-removed` | Rule removed | `ruleId` | `true` |
-| `rule-changed` | level/enforce_from/owners/adjustable/where changed | `ruleId` | `true` if `check` reports loosening (level weaker, enforce_from added/moved later, adjustable false->true); `false` if stronger/neutral; `null` if only where/owners changed and `check` reports no loosening |
-| `extends-changed` | extends list changed | `extends` | `true` if entry removed |
+| `exception-changed` | reason/owner/expires changed | `<rule> <target>` | `true` if expires moved later |
+| `rule-added` | New rule | `ruleId` | `true` if it overrides a pack rule in any way other than a stronger level (for example `level: "off"`), otherwise `false` |
+| `rule-removed` | Rule removed | `ruleId` | `true` unless the pack level that returns is stronger (for example removing a `level: "off"` override) |
+| `rule-changed` | level/enforce_from/owners/adjustable/where/on/message/extends changed | `ruleId` | `false` only when the level got stronger and nothing else changed; any other change (`enforce_from`, `adjustable`, `where`, `owners`, `on`, `message`, in either direction) is `true`, as `check` asks for approval |
+| `extends-changed` | extends list changed | `extends` | `true` |
 | `baseline-raised` | Baseline count increased | `ruleId` | `true` |
 | `baseline-lowered` | Baseline count decreased | `ruleId` | `false` |
 | `policy-loosened` | `check` reported loosening not tied to a file event above (for example `level: off` on a pack rule, a narrowed `on`, or an edit inside an `extends` file or `helm.yml`) | `ruleId` | `true` |
@@ -216,9 +219,13 @@ The last two columns (`verified`, `approval`) are filled for `pr-override` event
 | `pr-override-truncated` | The PR override record left some out (more than 50, or over 20,000 characters) | `""` | `null` |
 | `parse-error` | Policy file or bot PR override record failed to parse | `""` (or `<html_url>` for `pr-comments`) | `null` |
 
+These values hold when `check` can load the policy of the commit and its parent. When it cannot (no `.archtour/` in the parent, a file that does not parse, or a policy `check` rejects, which gives a warning), the file-level rules apply. In that fallback, `rule-changed` with only `where` or `owners` changes is `null`, an added `extends` entry is `false`, and `rule-removed` is always `true`.
+
 ### PR Override Cross-check and Trust Limit
 
-The bot comment that carries the override record is mutable: anyone with write access to the repository can edit or delete pull request comments, including the bot's, while the comment still shows the bot as author ([GitHub docs, "Managing disruptive comments"](https://docs.github.com/en/communities/moderating-comments-and-conversations/managing-disruptive-comments)). So each `pr-override` event from the record is checked against the approver's own `/archtour override <rule> <sha> <reason>` comment in the same export. A comment matches when it is on the same PR, its `user.login` is the event `author`, its `user.type` is `User`, it parses with `parseOverrideComment`, its comma-separated rule list contains the event's rule, its `sha` is the full event `commit`, and it was created no later than the override `date`. The event's `after` gets `verified` (`"matched"`, `"edited"`, or `"no-comment"`) and `approval` (the matching comment's `html_url` or `null`). An unedited match is preferred, then the earliest `created_at`. `edited` and `no-comment` need a human look.
+The bot comment that carries the override record is mutable: anyone with write access to the repository can edit or delete pull request comments, including the bot's, while the comment still shows the bot as author ([GitHub docs, "Managing disruptive comments"](https://docs.github.com/en/communities/moderating-comments-and-conversations/managing-disruptive-comments)). So each `pr-override` event from the record is checked against the approver's own `/archtour override <rule> <full sha>` comment in the same export. A comment matches when it is on the same PR, its `user.login` is the event `author`, its `user.type` is `User`, it parses with `parseOverrideComment`, its comma-separated rule list contains the event's rule, its `sha` is the full event `commit`, and it was created no later than the override `date`. The event's `after` gets `verified` (`"matched"`, `"edited"`, or `"no-comment"`) and `approval` (the matching comment's `html_url` or `null`). An unedited match is preferred, then the earliest `created_at`. `edited` and `no-comment` need a human look.
+
+`matched` proves only that the named user posted an unedited `/archtour override <rule> <full sha>` comment on that PR before the recorded time. It does NOT prove that `check` accepted that user: `check` also requires the `archtour-override` label applied by that user, that the user is not the PR author, write permission, and membership of the rule's owner team. A writer can also delete the bot comment (the override then disappears from the log with no trace) or force-push history. So `policy-log` is useful evidence, not tamper-proof evidence.
 
 `author` is the merger for merge commits and the PR author for squash merges (git records who committed, not who approved). The `date` of a `pr-override` is when `check` ran, not when the approval comment was created. Run the log on a full clone (`fetch-depth: 0`) or the shallow-clone warning appears.
 

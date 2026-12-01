@@ -74,20 +74,20 @@ function runCli(args) {
 }
 
 function auditJson(dir, extra = []) {
-  const result = runCli(["audit-log", dir, "--json", ...extra]);
-  assert.equal(result.status, 0, `audit-log failed: ${result.stderr}`);
+  const result = runCli(["policy-log", dir, "--json", ...extra]);
+  assert.equal(result.status, 0, `policy-log failed: ${result.stderr}`);
   return JSON.parse(result.stdout);
 }
 
 function auditText(dir, extra = []) {
-  const result = runCli(["audit-log", dir, ...extra]);
-  assert.equal(result.status, 0, `audit-log failed: ${result.stderr}`);
+  const result = runCli(["policy-log", dir, ...extra]);
+  assert.equal(result.status, 0, `policy-log failed: ${result.stderr}`);
   return result.stdout;
 }
 
 function auditCsv(dir, extra = []) {
-  const result = runCli(["audit-log", dir, "--csv", ...extra]);
-  assert.equal(result.status, 0, `audit-log failed: ${result.stderr}`);
+  const result = runCli(["policy-log", dir, "--csv", ...extra]);
+  assert.equal(result.status, 0, `policy-log failed: ${result.stderr}`);
   return result.stdout;
 }
 

@@ -8,14 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **`archtour audit-log`:** a policy change log from git history for `.archtour/` (exceptions, rules,
+- **`archtour policy-log`:** a policy change log from git history for `.archtour/` (exceptions, rules,
   `extends`, baseline), with commit, date, author and reason, the exceptions in force today and their expiry.
   Output is text, JSON or CSV (RFC 4180, formula-injection safe); `--since`, `--until`, `--max-commits` and
   `--as-of` narrow the range and the expiry status. A change is judged `weakened` exactly when `check` reports
   it as policy loosening for the same change (reusing `diffPolicy`), so `level: "off"` on a pack rule, a
   narrowed `on`, an edit inside an `extends` file and `.archtour/helm.yml` are reported. docs/GUARDRAILS.md
-  section 12 shows a monthly CI artifact.
-- **PR overrides in `audit-log`:** `--pr-comments <file>` reads the Archtour PR comment's hidden record (and
+  section 12 shows a monthly CI artifact. **New in 0.6.0, experimental** (output format may change in 0.7).
+- **PR overrides in `policy-log`:** `--pr-comments <file>` reads the Archtour PR comment's hidden record (and
   `--bot-login` names the bot), so overrides from PRs are merged into the log.
 - **Override cross-check:** each `pr-override` is checked against the approver's own
   `/archtour override <rule> <sha> <reason>` comment in the same export and gets `verified`

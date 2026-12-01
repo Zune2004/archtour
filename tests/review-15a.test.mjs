@@ -57,8 +57,8 @@ async function withRepo(prefix, fn) {
 }
 
 function auditJson(dir) {
-  const result = spawnSync(process.execPath, [CLI, "audit-log", dir, "--json"], { encoding: "utf8" });
-  assert.strictEqual(result.status, 0, `audit-log failed: ${result.stderr}`);
+  const result = spawnSync(process.execPath, [CLI, "policy-log", dir, "--json"], { encoding: "utf8" });
+  assert.strictEqual(result.status, 0, `policy-log failed: ${result.stderr}`);
   return JSON.parse(result.stdout);
 }
 

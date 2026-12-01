@@ -69,8 +69,8 @@ function runCli(args) {
 }
 
 function auditJson(dir, extra = []) {
-  const result = runCli(["audit-log", dir, "--json", ...extra]);
-  assert.equal(result.status, 0, `audit-log failed: ${result.stderr}`);
+  const result = runCli(["policy-log", dir, "--json", ...extra]);
+  assert.equal(result.status, 0, `policy-log failed: ${result.stderr}`);
   return JSON.parse(result.stdout);
 }
 
@@ -97,7 +97,7 @@ const EXCEPTIONS_ONE = `exceptions:
 `;
 
 test("exceptions: add, change and remove, newest first and sorted by key", async () => {
-  await withRepo("archtour-audit-log-exc-", async (dir) => {
+  await withRepo("archtour-policy-log-exc-", async (dir) => {
     writeFile(dir, ".archtour/exceptions.yml", `exceptions:
   - rule: no-privileged-containers
     target: service:db
@@ -199,7 +199,7 @@ test("exceptions: add, change and remove, newest first and sorted by key", async
 });
 
 test("exceptions: an earlier expiry or a reason change is not weakening", async () => {
-  await withRepo("archtour-audit-log-exc2-", async (dir) => {
+  await withRepo("archtour-policy-log-exc2-", async (dir) => {
     writeFile(dir, ".archtour/exceptions.yml", `exceptions:
   - rule: no-privileged-containers
     target: service:db
@@ -236,7 +236,7 @@ function writeRules(dir, doc) {
 }
 
 test("rules: add, remove, weaken, neutral changes, where and owners", async () => {
-  await withRepo("archtour-audit-log-rules-", async (dir) => {
+  await withRepo("archtour-policy-log-rules-", async (dir) => {
     const c1 = (() => {
       writeRules(dir, {
         version: 1,
@@ -494,7 +494,7 @@ test("rules: add, remove, weaken, neutral changes, where and owners", async () =
 });
 
 test("baseline: raised and lowered counts, absent is zero", async () => {
-  await withRepo("archtour-audit-log-base-", async (dir) => {
+  await withRepo("archtour-policy-log-base-", async (dir) => {
     writeFile(dir, ".archtour/baseline.json", JSON.stringify({ "rule-a": 2 }, null, 2) + "\n");
     const c1 = commitAll(dir, { message: "lock baseline", date: "2024-01-01T00:00:00+0000" });
 
@@ -551,7 +551,7 @@ test("baseline: raised and lowered counts, absent is zero", async () => {
 });
 
 test("merge commits are compared with their first parent", async () => {
-  await withRepo("archtour-audit-log-merge-", async (dir) => {
+  await withRepo("archtour-policy-log-merge-", async (dir) => {
     writeFile(dir, "README.md", "one\n");
     commitAll(dir, { message: "start", date: "2024-01-01T00:00:00+0000" });
 
@@ -585,7 +585,7 @@ test("merge commits are compared with their first parent", async () => {
 });
 
 test("a .yml to .yaml rename is not an add plus a remove", async () => {
-  await withRepo("archtour-audit-log-rename-", async (dir) => {
+  await withRepo("archtour-policy-log-rename-", async (dir) => {
     writeFile(dir, ".archtour/exceptions.yml", EXCEPTIONS_ONE);
     const c1 = commitAll(dir, { message: "add exceptions", date: "2024-01-01T00:00:00+0000" });
 
@@ -611,7 +611,7 @@ test("a .yml to .yaml rename is not an add plus a remove", async () => {
 // T-136a: after a parse error the next commit is compared with the last version that parsed (review-15 F3), so the
 // fixing commit lists only rule-b; before, it listed rule-a and rule-b as added against an empty state.
 test("an unparsable version gives one parse-error and the next commit is compared with the last version that parsed", async () => {
-  await withRepo("archtour-audit-log-parse-", async (dir) => {
+  await withRepo("archtour-policy-log-parse-", async (dir) => {
     writeRules(dir, { version: 1, rules: [{ id: "rule-a", level: "hard" }] });
     const c1 = commitAll(dir, { message: "valid rules", date: "2024-01-01T00:00:00+0000" });
 
@@ -663,7 +663,7 @@ test("an unparsable version gives one parse-error and the next commit is compare
 });
 
 test("current exceptions: status and the newest add/change commit", async () => {
-  await withRepo("archtour-audit-log-current-", async (dir) => {
+  await withRepo("archtour-policy-log-current-", async (dir) => {
     writeFile(dir, ".archtour/exceptions.yml", `exceptions:
   - rule: rule-a
     target: a
@@ -799,7 +799,7 @@ function parseCsv(text) {
 }
 
 test("CSV: exact header, RFC 4180 quoting and formula injection", async () => {
-  await withRepo("archtour-audit-log-csv-", async (dir) => {
+  await withRepo("archtour-policy-log-csv-", async (dir) => {
     writeFile(dir, ".archtour/exceptions.yml", EXCEPTIONS_ONE);
     const c1 = commitAll(dir, { message: "add exceptions", date: "2024-01-01T00:00:00+0000" });
 
@@ -812,7 +812,7 @@ test("CSV: exact header, RFC 4180 quoting and formula injection", async () => {
 `);
     const c2 = commitAll(dir, { message: "=SUM(1,2)", date: "2024-01-02T00:00:00+0000" });
 
-    const result = runCli(["audit-log", dir, "--csv"]);
+    const result = runCli(["policy-log", dir, "--csv"]);
     assert.equal(result.status, 0, result.stderr);
     const rows = parseCsv(result.stdout);
 
@@ -870,12 +870,12 @@ test("CSV: exact header, RFC 4180 quoting and formula injection", async () => {
 });
 
 test("default text report: header, event line, current exceptions, counts", async () => {
-  await withRepo("archtour-audit-log-text-", async (dir) => {
+  await withRepo("archtour-policy-log-text-", async (dir) => {
     writeFile(dir, ".archtour/exceptions.yml", EXCEPTIONS_ONE);
     const c1 = commitAll(dir, { message: "add exceptions", date: "2024-01-01T00:00:00+0000" });
     const short = c1.slice(0, 7);
 
-    const result = runCli(["audit-log", dir, "--as-of", "2025-06-15"]);
+    const result = runCli(["policy-log", dir, "--as-of", "2025-06-15"]);
     assert.equal(result.status, 0, result.stderr);
 
     const expected = [
@@ -901,14 +901,14 @@ test("default text report: header, event line, current exceptions, counts", asyn
 });
 
 test("--out writes the chosen output to a file without a BOM and nothing to stdout", async () => {
-  await withRepo("archtour-audit-log-out-", async (dir) => {
+  await withRepo("archtour-policy-log-out-", async (dir) => {
     writeFile(dir, ".archtour/exceptions.yml", EXCEPTIONS_ONE);
     commitAll(dir, { message: "add exceptions", date: "2024-01-01T00:00:00+0000" });
 
-    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "archtour-audit-log-outfiles-"));
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "archtour-policy-log-outfiles-"));
     try {
       const jsonPath = path.join(outDir, "report.json");
-      const jsonRun = runCli(["audit-log", dir, "--json", "--out", jsonPath]);
+      const jsonRun = runCli(["policy-log", dir, "--json", "--out", jsonPath]);
       assert.equal(jsonRun.status, 0, jsonRun.stderr);
       assert.equal(jsonRun.stdout, "");
       const jsonBytes = fs.readFileSync(jsonPath);
@@ -920,7 +920,7 @@ test("--out writes the chosen output to a file without a BOM and nothing to stdo
       assert.equal(parsed.summary.weakened, 1);
 
       const csvPath = path.join(outDir, "report.csv");
-      const csvRun = runCli(["audit-log", dir, "--csv", "--out", csvPath]);
+      const csvRun = runCli(["policy-log", dir, "--csv", "--out", csvPath]);
       assert.equal(csvRun.status, 0, csvRun.stderr);
       assert.equal(csvRun.stdout, "");
       const csvText = fs.readFileSync(csvPath, "utf8");
@@ -930,7 +930,7 @@ test("--out writes the chosen output to a file without a BOM and nothing to stdo
       );
 
       const textPath = path.join(outDir, "report.txt");
-      const textRun = runCli(["audit-log", dir, "--out", textPath]);
+      const textRun = runCli(["policy-log", dir, "--out", textPath]);
       assert.equal(textRun.status, 0, textRun.stderr);
       assert.equal(textRun.stdout, "");
       const textText = fs.readFileSync(textPath, "utf8");
@@ -943,9 +943,9 @@ test("--out writes the chosen output to a file without a BOM and nothing to stdo
 });
 
 test("errors: exit 3 with one stderr line", async () => {
-  const plain = fs.mkdtempSync(path.join(os.tmpdir(), "archtour-audit-log-norepo-"));
+  const plain = fs.mkdtempSync(path.join(os.tmpdir(), "archtour-policy-log-norepo-"));
   try {
-    const notRepo = runCli(["audit-log", plain, "--json"]);
+    const notRepo = runCli(["policy-log", plain, "--json"]);
     assert.equal(notRepo.status, 3);
     assert.equal(notRepo.stdout, "");
     assert.equal(notRepo.stderr, `archtour: not a git repository: ${plain}\n`);
@@ -953,41 +953,41 @@ test("errors: exit 3 with one stderr line", async () => {
     fs.rmSync(plain, { recursive: true, force: true });
   }
 
-  await withRepo("archtour-audit-log-errors-", async (dir) => {
+  await withRepo("archtour-policy-log-errors-", async (dir) => {
     writeFile(dir, "README.md", "one\n");
     commitAll(dir, { message: "start", date: "2024-01-01T00:00:00+0000" });
 
-    const unknownBranch = runCli(["audit-log", dir, "--branch", "nope"]);
+    const unknownBranch = runCli(["policy-log", dir, "--branch", "nope"]);
     assert.equal(unknownBranch.status, 3);
     assert.equal(unknownBranch.stdout, "");
     assert.match(unknownBranch.stderr, /^archtour: unknown branch: nope\n$/);
 
-    const badSince = runCli(["audit-log", dir, "--since", "not-a-date"]);
+    const badSince = runCli(["policy-log", dir, "--since", "not-a-date"]);
     assert.equal(badSince.status, 3);
     assert.match(badSince.stderr, /^archtour: invalid --since date: not-a-date\n$/);
 
-    const badUntil = runCli(["audit-log", dir, "--until", "2025-13-01"]);
+    const badUntil = runCli(["policy-log", dir, "--until", "2025-13-01"]);
     assert.equal(badUntil.status, 3);
     assert.match(badUntil.stderr, /^archtour: invalid --until date: 2025-13-01\n$/);
 
-    const badAsOf = runCli(["audit-log", dir, "--as-of", "2025-02-30"]);
+    const badAsOf = runCli(["policy-log", dir, "--as-of", "2025-02-30"]);
     assert.equal(badAsOf.status, 3);
     assert.match(badAsOf.stderr, /^archtour: invalid --as-of date: 2025-02-30\n$/);
 
-    const both = runCli(["audit-log", dir, "--json", "--csv"]);
+    const both = runCli(["policy-log", dir, "--json", "--csv"]);
     assert.equal(both.status, 3);
     assert.equal(both.stdout, "");
     assert.match(both.stderr, /^archtour: --json and --csv cannot be combined\n$/);
 
-    const unknownOption = runCli(["audit-log", dir, "--nope"]);
+    const unknownOption = runCli(["policy-log", dir, "--nope"]);
     assert.equal(unknownOption.status, 3);
     assert.equal(unknownOption.stdout, "");
-    assert.match(unknownOption.stderr, /^archtour: unknown option --nope \(run 'archtour help audit-log'\)\n$/);
+    assert.match(unknownOption.stderr, /^archtour: unknown option --nope \(run 'archtour help policy-log'\)\n$/);
   });
 });
 
 test("a repository with no policy files has no events and exits 0", async () => {
-  await withRepo("archtour-audit-log-empty-", async (dir) => {
+  await withRepo("archtour-policy-log-empty-", async (dir) => {
     writeFile(dir, "README.md", "one\n");
     const head = commitAll(dir, { message: "start", date: "2024-01-01T00:00:00+0000" });
 
@@ -998,14 +998,14 @@ test("a repository with no policy files has no events and exits 0", async () => 
     assert.equal(result.head, head);
     assert.equal(result.asOf, new Date().toISOString().slice(0, 10));
 
-    const text = runCli(["audit-log", dir]);
+    const text = runCli(["policy-log", dir]);
     assert.equal(text.status, 0, text.stderr);
     assert.match(text.stdout, /\nEvents \(newest first\):\nnone\n\nCurrent exceptions:\nnone\n\nCounts by kind: none\nWeakened events: 0\n$/);
   });
 });
 
 test("--since, --until and --max-commits filter the walked commits", async () => {
-  await withRepo("archtour-audit-log-window-", async (dir) => {
+  await withRepo("archtour-policy-log-window-", async (dir) => {
     writeFile(dir, ".archtour/exceptions.yml", `exceptions:\n  - rule: rule-a\n    target: a\n    reason: one\n    owner: "@a"\n    expires: "2025-12-31"\n`);
     commitAll(dir, { message: "january", date: "2024-01-01T00:00:00+0000" });
 
@@ -1032,22 +1032,22 @@ test("--since, --until and --max-commits filter the walked commits", async () =>
   });
 });
 
-test("help audit-log is wired and the global help names the command", () => {
-  const help = runCli(["help", "audit-log"]);
+test("help policy-log is wired and the global help names the command", () => {
+  const help = runCli(["help", "policy-log"]);
   assert.equal(help.status, 0, help.stderr);
-  assert.match(help.stdout, /^usage: archtour audit-log /);
+  assert.match(help.stdout, /^usage: archtour policy-log /);
   for (const option of ["--branch", "--since", "--until", "--max-commits", "--as-of", "--json", "--csv", "--out"]) {
     assert.match(help.stdout, new RegExp(`^  ${option.replace("-", "\\-")}(?: <[^>]+>)?\\s`, "m"));
   }
 
   const global = runCli(["help"]);
   assert.equal(global.status, 0, global.stderr);
-  assert.match(global.stdout, /^  audit-log \[<repoDir>\] +Audit policy changes/m);
+  assert.match(global.stdout, /^  policy-log \[<repoDir>\] +Audit policy changes/m);
 });
 
 // Orchestrator (T-134 review): a broken file that later commits do not touch gives one parse-error, not one per commit.
 test("an untouched unparsable file is not reported again by later commits", async () => {
-  await withRepo("archtour-audit-log-untouched-", async (dir) => {
+  await withRepo("archtour-policy-log-untouched-", async (dir) => {
     writeFile(dir, ".archtour/rules.yml", "version: 1\nrules: [\n");
     const c1 = commitAll(dir, { message: "broken rules", date: "2024-02-01T00:00:00+0000" });
     writeFile(dir, ".archtour/baseline.json", "{\"rule-a\": 2}\n");
