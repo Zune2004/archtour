@@ -220,7 +220,8 @@ test("example 2 - F7: a shallow clone gives the shallow-clone warning, first in 
       assert.deepStrictEqual(lines.slice(5, 10), ["", "Warnings:", `  - ${warning}`, "", "Events (newest first):"]);
 
       const csvLines = auditCsv(shallowDir).trimEnd().split("\n");
-      assert.strictEqual(csvLines[csvLines.length - 1], `,,,,,warning,,,,,,${warning}`);
+      // T-136c: CSV rows gained the verified and approval columns.
+      assert.strictEqual(csvLines[csvLines.length - 1], `,,,,,warning,,,,,,${warning},,`);
     } finally {
       fs.rmSync(shallowDir, { recursive: true, force: true });
     }
@@ -318,7 +319,7 @@ test("example 2 - F10: no Archtour comment from the bot login gives a warning an
       assert.deepStrictEqual(result.warnings, [
         `no Archtour PR comments from github-actions[bot] in ${file} (1 comments read); check --bot-login`
       ]);
-      assert.deepStrictEqual(result.summary.prComments, { read: 1, botComments: 0, records: 0 });
+      assert.deepStrictEqual(result.summary.prComments, { read: 1, botComments: 0, records: 0, unverified: 0 }); // T-136c: + unverified
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

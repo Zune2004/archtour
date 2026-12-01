@@ -930,22 +930,23 @@ archtour audit-log --json --out policy-changes.json
 
 ### What is Recorded
 
-The command walks the first-parent history of the branch (default `HEAD`) and compares each commit with its first parent. Only commits that touch one of the policy files produce events:
+The command walks the first-parent history of the branch (default `HEAD`) and compares each commit with its first parent. A commit produces events when it changes anything under `.archtour/`, not only the three files below:
 
 | File | Events produced |
 |------|-----------------|
 | `.archtour/exceptions.yml` / `.archtour/exceptions.yaml` | `exception-added`, `exception-removed`, `exception-changed` |
 | `.archtour/rules.yml` / `.archtour/rules.yaml` | `rule-added`, `rule-removed`, `rule-changed`, `extends-changed` |
 | `.archtour/baseline.json` | `baseline-raised`, `baseline-lowered` |
+| any other file under `.archtour/` (an `extends` file such as `.archtour/org.yml`, or `.archtour/helm.yml`) | its effect on the effective policy as `policy-loosened` (or nothing when it does not loosen it) |
 
 A `.yml` to `.yaml` rename is treated as a single file (not an add plus a remove).
 
 ### Event Fields
 
 Every event has:
-- `date` — committer date, ISO 8601 UTC with `Z`
+- `date` — committer date, ISO 8601 UTC with `Z` (for a `pr-override`, the time `check` ran)
 - `commit` — full SHA
-- `author` — author name
+- `author` — author name (for a `pr-override`, the login that approved it; see the trust limit below)
 - `email` — author email
 - `subject` — commit subject
 - `kind` — event kind (see table below)
@@ -956,20 +957,33 @@ Every event has:
 
 ### What `weakened` Means
 
+`weakened` is not a second opinion: a change is `true` when `archtour check` would report it as policy loosening (`policy-changed` / `diffPolicy`) for the same change, judged on the effective merged policy that reads every file under `.archtour/` (including `extends` files and `.archtour/helm.yml`). Adding a pack rule with `level: "off"`, narrowing `on`, or editing an `extends` file is therefore `true`, not `null` or `false`. When a commit cannot be judged by `check`, `weakened` falls back to the file-level rules in the table.
+
 | Kind | `weakened: true` when | `weakened: false` when | `weakened: null` when |
 |------|----------------------|------------------------|----------------------|
 | `exception-added` | always | — | — |
 | `exception-removed` | — | always | — |
 | `exception-changed` | `expires` moved later or removed | `reason` or `owner` changed, `expires` moved earlier | — |
-| `rule-added` | — | always | — |
+| `rule-added` | the level is weaker than the inherited policy (`level: "off"` on a pack rule) | otherwise | — |
 | `rule-removed` | always | — | — |
-| `rule-changed` | level got weaker, `enforce_from` added or moved later, `adjustable` false→true | level stronger/neutral, `enforce_from` removed or moved earlier, `adjustable` true→false | only `where` or `owners` changed |
+| `rule-changed` | level got weaker, `enforce_from` added or moved later, `adjustable` false→true | level stronger/neutral, `enforce_from` removed or moved earlier, `adjustable` true→false | only `where` or `owners` changed and `check` reports no loosening |
 | `extends-changed` | an `extends` entry was removed | an `extends` entry was added | — |
 | `baseline-raised` | always | — | — |
 | `baseline-lowered` | — | always | — |
+| `policy-loosened` | always (`check` reported loosening not tied to one of the events above; key and message come from `check`) | — | — |
 | `pr-override` | always | — | — |
 | `pr-override-truncated` | — | — | always |
 | `parse-error` | — | — | always |
+
+### Warnings
+
+`--json` always has `warnings: [string]` (possibly empty). The text report prints a `Warnings:` block right after the header, and CSV adds one row per warning with `kind: "warning"`. They say when the log may be incomplete:
+
+- `shallow clone: history before <oldest sha> is missing; run git fetch --unshallow for a complete log`
+- `--max-commits <n> reached: <m> older policy commits not shown`
+- `<file> at the branch tip does not parse; current exceptions are unknown` (for the exceptions file) or `<file> at the branch tip does not parse`
+- `no Archtour PR comments from <bot-login> in <file> (<n> comments read); check --bot-login`
+- `<sha> .archtour/ is not a valid policy for check (<reason>); weakening for this commit is judged from file changes only`
 
 ### Current Exceptions
 
@@ -977,6 +991,8 @@ At the end of the report, a table shows every exception in force at the branch t
 - `rule`, `target`, `reason`, `owner`, `expires`
 - `added` — `{commit, date, author}` of the newest event that added or last changed it (or `null` if older than the walked range)
 - `status` — `expired` (expires < `--as-of`), `expiring` (within 30 days inclusive), `active`, or `no-expiry`
+
+If the exceptions file at the branch tip does not parse, `current.exceptions` is `null` (not `[]`) and the text report says `unknown (tip does not parse)`; the log never silently reports "no current exceptions" for a broken policy file.
 
 ### PR Overrides (`--pr-comments`)
 
@@ -989,9 +1005,19 @@ gh api --paginate "repos/OWNER/REPO/issues/comments?since=2026-01-01T00:00:00Z" 
 archtour audit-log --pr-comments comments.json
 ```
 
-In GitHub Actions, pass `env: GH_TOKEN: ${{ github.token }}` with `issues: read` or `pull-requests: read` permission. `audit-log` accepts a single JSON array, concatenated arrays from `gh api --paginate`, or an array of arrays from `gh api --paginate --slurp`. Only comments from a `Bot` matching `--bot-login` (default `github-actions[bot]`) whose body contains `<!-- archtour-guardrails -->` are decoded; user comments are ignored even if they copy the hidden record.
+In GitHub Actions, pass `env: GH_TOKEN: ${{ github.token }}` with `issues: read` or `pull-requests: read` permission. `audit-log` accepts a single JSON array, concatenated arrays from `gh api --paginate`, or an array of arrays from `gh api --paginate --slurp`. Only comments from a `Bot` matching `--bot-login` (default `github-actions[bot]`) whose body contains `<!-- archtour-guardrails -->` are decoded; a user comment copying the hidden record is never read as the record. When `--pr-comments` is given, `summary.prComments` reports `{read, botComments, records, unverified}`.
 
-**Trust limit**: The log shows what the bot comment recorded. Anyone who can run a workflow with write access in the repository can post a comment as `github-actions[bot]`, so protect workflow changes (for example, with `CODEOWNERS` on `.github/`).
+**Cross-check against the approver's own comment.** The bot record alone proves little (see the trust limit), so for every `pr-override` event `audit-log` looks in the same export for the approver's own `/archtour override <rule> <sha> <reason>` comment and sets two fields in `after`:
+- `verified` — `"matched"` when a matching comment exists and was not edited (`updated_at` equals `created_at`), `"edited"` when only edited matches exist, `"no-comment"` when there is none;
+- `approval` — the `html_url` of the matching comment, or `null`.
+
+A comment matches when it is on the same PR (`issue_url`), `user.login` equals the event `author`, `user.type` is `User`, `parseOverrideComment` reads it, its comma-separated rule list contains the event's rule, its `sha` equals the event `commit` (the full 40-character SHA; a short SHA does not match), and its `created_at` is not later than the override `date`. An unedited match is preferred, then the earliest `created_at`. The text report appends ` [UNVERIFIED]` to each `pr-override` line that is not `matched`, and `summary.prComments.unverified` counts them.
+
+**Trust limit**: a bot comment is mutable. Anyone with write access to the repository can edit or delete pull request comments, including the bot's, and the comment keeps showing the bot as its author ([GitHub docs, "Managing disruptive comments"](https://docs.github.com/en/communities/moderating-comments-and-conversations/managing-disruptive-comments)). That is why every override is checked against the approver's own comment, and why `edited` and `no-comment` need a human look: they mean the bot record is not backed by an unedited approval comment. Protect workflow changes too (for example, with `CODEOWNERS` on `.github/`), because anyone who can run a workflow can post as the bot.
+
+`author` is the merger for merge commits and the PR author for squash merges: git records who committed, not who approved. The `date` of a `pr-override` is when `check` ran, not when the approval comment was created; the override's `commit` is the PR head SHA, which does not exist on `main` after a squash merge.
+
+Run the log on a **full** clone (`fetch-depth: 0` in `actions/checkout`). A shallow clone is detected and gives the shallow-clone warning instead of a confidently wrong history.
 
 ### CI Example — Monthly Policy Change Artifact
 
@@ -1030,7 +1056,7 @@ jobs:
           retention-days: 90
 ```
 
-This exports recent PR comments, merges any recorded PR overrides into the git policy audit log, and saves the CSV as a build artifact once a month.
+This exports recent PR comments, merges any recorded PR overrides into the git policy audit log, and saves the CSV as a build artifact once a month. The `since` filter applies to the comment export; the git side still walks the branch history (up to `--max-commits`, default 1000), so pass `--since` to `audit-log` too if each run should cover only the last month.
 
 ---
 

@@ -41,6 +41,8 @@ node tools/cli.mjs audit-history . --max-commits 200
 > [!NOTE]
 > Run `audit-history` on a **full** git clone (shallow clones blame all existing debt on the oldest commit in the shallow boundary).
 
+To audit changes to the Archtour policy itself (exceptions, rules, baseline, extends) and PR overrides, use `archtour audit-log`; see [GUARDRAILS 12](https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#12-policy-change-log-archtour-audit-log).
+
 On a clean branch or a branch with no risky changes, Archtour prints a pass:
 
 ```markdown

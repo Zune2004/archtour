@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **`archtour audit-log`:** a policy change log from git history for `.archtour/` (exceptions, rules,
+  `extends`, baseline), with commit, date, author and reason, the exceptions in force today and their expiry.
+  Output is text, JSON or CSV (RFC 4180, formula-injection safe); `--since`, `--until`, `--max-commits` and
+  `--as-of` narrow the range and the expiry status. A change is judged `weakened` exactly when `check` reports
+  it as policy loosening for the same change (reusing `diffPolicy`), so `level: "off"` on a pack rule, a
+  narrowed `on`, an edit inside an `extends` file and `.archtour/helm.yml` are reported. docs/GUARDRAILS.md
+  section 12 shows a monthly CI artifact.
+- **PR overrides in `audit-log`:** `--pr-comments <file>` reads the Archtour PR comment's hidden record (and
+  `--bot-login` names the bot), so overrides from PRs are merged into the log.
+- **Override cross-check:** each `pr-override` is checked against the approver's own
+  `/archtour override <rule> <sha> <reason>` comment in the same export and gets `verified`
+  (`matched` / `edited` / `no-comment`) and the `approval` comment link, because anyone with write access can
+  edit or delete comments, including the bot's. Unmatched overrides are marked `[UNVERIFIED]`.
+- **Warnings for a partial log:** a shallow clone, `--max-commits` reached, a policy file that does not parse
+  at the branch tip, or no matching bot comment make the output say so instead of printing a clean log.
+
 ## [0.5.0] - 2026-11-27
 
 ### Added

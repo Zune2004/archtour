@@ -502,7 +502,9 @@ test("example 3a: each override becomes a pr-override event with correct fields"
     assert.deepEqual(ev.after, {
       reason: "=SUM(1,2)",
       pr: 42,
-      comment: "https://github.com/acme/app/pull/42#issuecomment-1001"
+      comment: "https://github.com/acme/app/pull/42#issuecomment-1001",
+      verified: "no-comment", // T-136c: no approver /archtour override comment in this fixture
+      approval: null // T-136c: so there is no matching approver comment URL
     });
   });
 });

@@ -9,6 +9,7 @@ import YAML from "yaml";
 
 import { runGit } from "./history.mjs";
 import { diffPolicy, loadRules, loadExceptionsFile } from "./rules.mjs";
+import { parseOverrideComment } from "./override.mjs";
 
 const GUARDRAILS_MARKER = "<!-- archtour-guardrails -->";
 const DEFAULT_BOT_LOGIN = "github-actions[bot]";
@@ -712,6 +713,72 @@ function readPrCommentEvents(prCommentsPath, botLogin) {
   return events;
 }
 
+function crossCheckOverrides(events, prCommentsPath) {
+  if (!prCommentsPath) return;
+
+  let comments;
+  try {
+    const raw = fs.readFileSync(prCommentsPath, "utf8");
+    comments = parsePrCommentsJson(raw, prCommentsPath);
+  } catch {
+    return;
+  }
+
+  const prOverrideEvents = events.filter((e) => e.kind === "pr-override");
+
+  for (const event of prOverrideEvents) {
+    const eventRuleId = event.key.split(" ")[0];
+    const eventCommit = event.commit.toLowerCase();
+    const eventDate = Date.parse(event.date);
+    const eventAuthor = event.author;
+    const eventPrNumber = event.after?.pr ?? null;
+
+    let bestMatch = null;
+    let bestMatchIsUnedited = false;
+    let bestMatchCreatedAt = null;
+
+    for (const comment of comments) {
+      if (!comment || typeof comment !== "object" || Array.isArray(comment)) continue;
+      if (comment.user?.type !== "User") continue;
+      if (comment.user?.login !== eventAuthor) continue;
+
+      const commentPrNumber = extractPrNumber(comment.issue_url);
+      if (eventPrNumber !== null && commentPrNumber !== eventPrNumber) continue;
+
+      if (typeof comment.body !== "string") continue;
+      const parsed = parseOverrideComment(comment.body);
+      if (!parsed) continue;
+
+      const commentRuleIds = parsed.ruleId.split(",").map((r) => r.trim());
+      if (!commentRuleIds.includes(eventRuleId)) continue;
+
+      const commentSha = parsed.sha.toLowerCase();
+      if (commentSha !== eventCommit) continue;
+
+      const commentCreatedAt = Date.parse(comment.created_at);
+      if (Number.isNaN(commentCreatedAt)) continue;
+      if (commentCreatedAt > eventDate) continue;
+
+      const isUnedited = comment.created_at === comment.updated_at;
+      if (bestMatch === null ||
+          (isUnedited && !bestMatchIsUnedited) ||
+          (isUnedited === bestMatchIsUnedited && commentCreatedAt < bestMatchCreatedAt)) {
+        bestMatch = comment;
+        bestMatchIsUnedited = isUnedited;
+        bestMatchCreatedAt = commentCreatedAt;
+      }
+    }
+
+    if (bestMatch) {
+      event.after.verified = bestMatchIsUnedited ? "matched" : "edited";
+      event.after.approval = typeof bestMatch.html_url === "string" ? bestMatch.html_url : null;
+    } else {
+      event.after.verified = "no-comment";
+      event.after.approval = null;
+    }
+  }
+}
+
 export async function auditLog(repoDir = ".", opts = {}) {
   const dir = path.resolve(repoDir);
   const branch = opts.branch ? String(opts.branch) : "HEAD";
@@ -1100,6 +1167,9 @@ export async function auditLog(repoDir = ".", opts = {}) {
         if (aIsPr !== bIsPr) return aIsPr ? 1 : -1;
         return 0;
       });
+
+      // Cross-check pr-override events against approver comments
+      crossCheckOverrides(events, prCommentsPath);
     }
 
     // Add prComments to summary
@@ -1139,6 +1209,14 @@ export async function auditLog(repoDir = ".", opts = {}) {
     const sortedByKind = {};
     for (const kind of Object.keys(byKind).sort()) sortedByKind[kind] = byKind[kind];
 
+    const prCommentEvents = events.filter((event) => event.kind === "pr-override");
+    const prComments = {
+      read: commentsRead,
+      botComments: botCommentsWithMarker,
+      records: recordsDecoded,
+      unverified: prCommentEvents.filter((event) => event.after?.verified !== "matched").length
+    };
+
     return {
       repo: dir,
       branch,
@@ -1151,7 +1229,7 @@ export async function auditLog(repoDir = ".", opts = {}) {
       summary: {
         byKind: sortedByKind,
         weakened: events.filter((event) => event.weakened === true).length,
-        prComments: { read: commentsRead, botComments: botCommentsWithMarker, records: recordsDecoded }
+        prComments
       },
       warnings
     };
@@ -1266,11 +1344,12 @@ export function formatAuditLogText(result) {
   } else {
     for (const event of result.events) {
       const marker = event.weakened === true ? " [WEAKENED]" : "";
+      const unverifiedMarker = event.kind === "pr-override" && event.after?.verified !== "matched" ? " [UNVERIFIED]" : "";
       const message = event.message ? ` (${escapeControlChars(event.message)})` : "";
       const commitShort = event.commit ? event.commit.slice(0, 7) : "-";
       lines.push(
         `${event.date} ${commitShort} ${escapeControlChars(event.author)} ${escapeControlChars(event.kind)} ` +
-          `${escapeControlChars(event.key || "-")} ${escapeControlChars(displayValue(event.before))} -> ${escapeControlChars(displayValue(event.after))}${marker}${message}`
+          `${escapeControlChars(event.key || "-")} ${escapeControlChars(displayValue(event.before))} -> ${escapeControlChars(displayValue(event.after))}${marker}${unverifiedMarker}${message}`
       );
     }
   }
@@ -1311,9 +1390,11 @@ function csvCell(value) {
 
 export function formatAuditLogCsv(result) {
   const rows = [
-    ["date", "commit", "author", "email", "subject", "kind", "file", "key", "weakened", "before", "after", "message"]
+    ["date", "commit", "author", "email", "subject", "kind", "file", "key", "weakened", "before", "after", "message", "verified", "approval"]
   ];
   for (const event of result.events) {
+    const verified = event.kind === "pr-override" && event.after?.verified ? event.after.verified : "";
+    const approval = event.kind === "pr-override" && event.after?.approval ? event.after.approval : "";
     rows.push([
       event.date,
       event.commit,
@@ -1326,13 +1407,15 @@ export function formatAuditLogCsv(result) {
       event.weakened === null ? "null" : String(event.weakened),
       event.before === undefined ? "" : JSON.stringify(event.before),
       event.after === undefined ? "" : JSON.stringify(event.after),
-      event.message === undefined ? "" : event.message
+      event.message === undefined ? "" : event.message,
+      verified,
+      approval
     ]);
   }
-  // Add warning rows
+  // Add warning rows (same width as the header).
   if (result.warnings && result.warnings.length > 0) {
     for (const warning of result.warnings) {
-      rows.push(["", "", "", "", "", "warning", "", "", "", "", "", warning]);
+      rows.push(["", "", "", "", "", "warning", "", "", "", "", "", warning, "", ""]);
     }
   }
   return rows.map((row) => row.map(csvCell).join(",")).join("\n");

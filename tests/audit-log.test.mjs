@@ -828,7 +828,9 @@ test("CSV: exact header, RFC 4180 quoting and formula injection", async () => {
       "weakened",
       "before",
       "after",
-      "message"
+      "message",
+      "verified", // T-136c: new CSV column for the override cross-check
+      "approval" // T-136c: new CSV column for the matching approver comment
     ]);
 
     assert.deepEqual(rows[1], [
@@ -843,7 +845,9 @@ test("CSV: exact header, RFC 4180 quoting and formula injection", async () => {
       "false",
       JSON.stringify({ reason: "legacy database" }),
       JSON.stringify({ reason: 'he said "no", twice' }),
-      ""
+      "",
+      "", // T-136c: verified is empty for non-PR events
+      "" // T-136c: approval is empty for non-PR events
     ]);
 
     assert.deepEqual(rows[2], [
@@ -858,7 +862,9 @@ test("CSV: exact header, RFC 4180 quoting and formula injection", async () => {
       "true",
       "",
       JSON.stringify({ reason: "legacy database", owner: "@alice", expires: "2025-12-31" }),
-      ""
+      "",
+      "", // T-136c: verified is empty for non-PR events
+      "" // T-136c: approval is empty for non-PR events
     ]);
   });
 });
@@ -920,7 +926,7 @@ test("--out writes the chosen output to a file without a BOM and nothing to stdo
       const csvText = fs.readFileSync(csvPath, "utf8");
       assert.equal(
         csvText.split("\n")[0],
-        "date,commit,author,email,subject,kind,file,key,weakened,before,after,message"
+        "date,commit,author,email,subject,kind,file,key,weakened,before,after,message,verified,approval" // T-136c: two new columns
       );
 
       const textPath = path.join(outDir, "report.txt");
