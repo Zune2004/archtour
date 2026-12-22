@@ -199,6 +199,8 @@ See [`docs/GUARDRAILS.md`](https://github.com/Zune2004/archtour/blob/main/docs/G
 | **Kubernetes** (`.yaml`) | Privileged containers, running as root (`runAsUser: 0`, or no `runAsNonRoot: true`, so every new workload must set it), hostPath volume mounts, removing Ingress TLS, exposing services via LoadBalancer or NodePort. | Allowing privilege escalation, adding Linux capabilities, external registry, removing resource limits, new containers without limits. |
 | **Terraform Plans** (`tfplan.json`) | Deleting stateful databases (RDS, Cloud SQL, DynamoDB), replacing stateful databases, public security group ingress (`0.0.0.0/0`), public S3 buckets, disabled encryption or deletion protection. | Deleting non-stateful resources, wildcard IAM policies. |
 
+See the [measured precision](https://github.com/Zune2004/archtour/blob/main/docs/PRECISION.md) from the history audit.
+
 ## Big repositories
 
 For large monorepos and enterprise codebases:
