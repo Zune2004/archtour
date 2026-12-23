@@ -993,10 +993,17 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
     }
   }
 
+  // A Helm template is a skipped file with the generic template reason that sits under a templates/ folder. A values.yaml
+  // that merely contains {{ }} gets the same reason but is a plain chart file: it is advisory when already skipped in base.
+  const isHelmTemplateSkip = (s, n) => s.reason?.startsWith("Helm template:") && /(^|\/)templates\//.test(n);
   // Skipped in base with the same fingerprint = unchanged, still not checked: nothing new to tell this PR
+  const baseSkippedPaths = new Set();
   const baseSkippedFingerprints = new Map();
   for (const s of Array.isArray(baseFacts?.skipped) ? baseFacts.skipped : []) {
-    if (s && s.fingerprint) baseSkippedFingerprints.set(normPath(s.path || s.file), s.fingerprint);
+    if (!s) continue;
+    const n = normPath(s.path || s.file);
+    if (!isHelmTemplateSkip(s, n)) baseSkippedPaths.add(n);
+    if (s.fingerprint) baseSkippedFingerprints.set(n, s.fingerprint);
   }
   for (const s of Array.isArray(headFacts?.skipped) ? headFacts.skipped : []) {
     const n = normPath(s?.path || s?.file);
@@ -1019,17 +1026,21 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
 
       // 1. Which rule reports the skip:
       //    - a changed file in a folder skipped by default: advisory file-not-checked (a notice, never blocking);
-      //    - a new or edited file the check could not read (Helm template, size cap), when there is a base to compare
-      //      with: changed-file-not-checked, soft by default and lowerable only in the base-branch policy. Every trick
-      //      that made a manifest look like a template (a Chart.yaml above it, a token in a value) lands here, so "could
-      //      not read it" is never reported as "nothing found";
+      //    - a non-template file or a file over the size cap already skipped in base: file-not-checked;
+      //    - an edited Helm template skipped as a template in both revisions: changed-file-not-checked;
+      //    - a new or edited unreadable file with no base skip or successful base parse: changed-file-not-checked;
       //    - a file that parsed in base (also gets parse-error-head below), or a state scan with no base: file-not-checked.
       const hasBase = Array.isArray(baseFacts?.sources);
-      const useChangedRule = hasBase && !s.folderSkip && !wasParsedInBase;
+      const alreadySkippedInBase = !s.folderSkip && !wasParsedInBase && !isHelmTemplateSkip(s, normF) && baseSkippedPaths.has(normF);
+      const useChangedRule = hasBase && !s.folderSkip && !wasParsedInBase && !alreadySkippedInBase;
       const reportRule = useChangedRule ? changedFileNotCheckedRule : fileNotCheckedRule;
       const reportId = useChangedRule ? "changed-file-not-checked" : "file-not-checked";
-      const findingLevel = s.folderSkip ? "advisory" : (reportRule ? reportRule.level : (useChangedRule ? "soft" : "advisory"));
-      if (findingLevel !== "off" && !(s.folderSkip && fileNotCheckedRule && fileNotCheckedRule.level === "off")) {
+      const noticeOnly = s.folderSkip || alreadySkippedInBase;
+      const configuredLevel = reportRule?.level ?? (useChangedRule ? "soft" : "advisory");
+      const findingLevel = noticeOnly && configuredLevel !== "off" ? "advisory" : configuredLevel;
+      if (findingLevel !== "off") {
+        const baseNote = alreadySkippedInBase ? " (already not checked in the base)" : "";
+        const message = `Candidate architecture file '${s.file}' was not checked${baseNote}: ${s.reason}`;
         findings.push({
           ruleId: reportRule ? reportRule.id : reportId,
           level: findingLevel,
@@ -1040,9 +1051,9 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
             source: { file: s.file, line: 1 },
             after: s.reason,
             reason: s.reason,
-            message: `Candidate architecture file '${s.file}' was not checked: ${s.reason}`
+            message
           },
-          message: `Candidate architecture file '${s.file}' was not checked: ${s.reason}`,
+          message,
           detail: s.reason,
           owners: reportRule?.owners || [],
           docs: reportRule?.docs || "https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#file-not-checked",

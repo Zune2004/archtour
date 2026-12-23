@@ -226,7 +226,7 @@ Known gaps (the check does not see these changes):
 
 ## Files it cannot read
 
-A new or edited file that Archtour cannot read (a Helm template, a file over the size cap, a UTF-16 file) blocks the PR with a soft `changed-file-not-checked` finding: its rules did not run, so it is never reported as "nothing found". If you render Helm charts and scan the output in another step, lower that rule to `advisory` in the base branch's `.archtour/rules.yml` (see [GUARDRAILS 8.7](https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#file-not-checked)).
+A new or edited file that Archtour cannot read (a Helm template, a file over the size cap, a UTF-16 file) blocks the PR with a soft `changed-file-not-checked` finding with one exception for edits to non-template files or files over the size cap already skipped in base, which produce an advisory: its rules did not run, so it is never reported as "nothing found". If you render Helm charts and scan the output in another step, lower that rule to `advisory` in the base branch's `.archtour/rules.yml` (see [GUARDRAILS 8.7](https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#file-not-checked)).
 
 ## How it compares
 

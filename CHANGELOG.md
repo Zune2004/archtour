@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Report added, edited, or removed non-template Helm chart files as not checked in two-folder comparisons.
+- Report edits to non-template files or files over the size cap already skipped in base as advisory `file-not-checked`, subject to the base policy. Edits to files skipped as Helm templates still block by default.
+
 ## [0.6.0] - 2026-12-01
 
 ### Added

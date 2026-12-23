@@ -140,9 +140,10 @@ test("a. --render-helm off, values-only change to privileged: true -> changed-fi
   }
 });
 
-// b. FAILS-TODAY: render on, chart with {{ required "url is required" .Values.url }} and no
-// values providing it: head changes only values.yaml -> changed-file-not-checked for values.yaml, exit 2.
-test("b. render on, required value missing and head changes values.yaml -> changed-file-not-checked for values.yaml", { skip: SKIP_HELM }, () => {
+// b. (changed 22-12, owner decision Q55-C) render on, chart with {{ required "url is required" .Values.url }} and no
+// values providing it, in the base too: head changes only values.yaml -> nothing was lost, so an advisory
+// file-not-checked for values.yaml ("already not checked in the base"), exit 0. Was: blocking changed-file-not-checked, exit 2.
+test("b. render on, required value missing in base and head, head changes values.yaml -> advisory file-not-checked for values.yaml", { skip: SKIP_HELM }, () => {
   const { dir, base } = makeRepo({
     base: (repoDir) => {
       writeChart(repoDir, { template: REQUIRED_URL_TEMPLATE, values: "image: nginx:1.27\n" });
@@ -153,10 +154,12 @@ test("b. render on, required value missing and head changes values.yaml -> chang
   });
   try {
     const run = runCheck(dir, base, ["--render-helm", "on"]);
-    assert.equal(run.status, 2, run.stderr || run.stdout);
-    const finding = changedFileNotCheckedFinding(run.json, "values.yaml");
-    assert.ok(finding, `expected changed-file-not-checked for values.yaml in ${run.stdout}`);
-    assert.equal(finding.level, "soft");
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+    assert.deepEqual(run.json.findings.map(f => f.ruleId), ["file-not-checked"]);
+    const [finding] = run.json.findings;
+    assert.equal(finding.source.file.endsWith("values.yaml"), true, finding.source.file);
+    assert.equal(finding.level, "advisory");
+    assert.equal(finding.message.includes("already not checked in the base"), true, finding.message);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

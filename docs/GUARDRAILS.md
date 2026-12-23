@@ -577,6 +577,8 @@ When a file is skipped as a Helm template, `check` emits a finding naming the fi
 
 If a file was parsed (had entities) in base and is skipped in head, it is treated like an unparsable file in head (`parse-error-head` soft finding), preventing silent bypasses or treating resources as removed.
 
+Two-folder checks report added, edited, and removed non-template chart files as not checked. Render the charts in CI and scan the output.
+
 To scan Helm charts with Archtour Guardrails:
 1. Render templates to static manifests:
    ```bash
@@ -717,7 +719,7 @@ Archtour never runs `terraform`, never connects to cloud APIs or networks, never
 
 Candidate architecture files that cannot be scanned (e.g. Helm templates or files exceeding the size cap) emit a `file-not-checked` finding naming the file and the reason. The level depends on what the skip hides:
 
-- **New or edited file that cannot be read (Helm template, over the size cap):** blocking `soft` `changed-file-not-checked`
+- **New or edited unreadable file with no base skip or successful base parse:** blocking `soft` `changed-file-not-checked`
   (exit code 2), whether or not it sits in a Helm chart. Its rules did not run, so a privileged container in it would not be
   seen; the check never treats "could not read it" as "nothing to report". Teams that render their Helm charts and scan the
   output in another step can lower this rule in the **base branch** policy:
@@ -729,7 +731,9 @@ Candidate architecture files that cannot be scanned (e.g. Helm templates or file
     - id: changed-file-not-checked
       level: advisory
   ```
-- **Unchanged file that cannot be read** (full scans only): `advisory` `file-not-checked`.
+- **Edited non-template file or file over the size cap already skipped in base:** `advisory` `file-not-checked`.
+  Edits to files skipped as Helm templates still block by default. Set `file-not-checked` to `off` in the base policy to suppress the advisory.
+- **Unchanged file skipped in both revisions with the same fingerprint:** no finding in comparisons. A state scan reports `advisory` `file-not-checked`.
 - **Changed file in a folder skipped by default** (dot-folders, `build/`, `out/`, `dist/`, `target/`, `vendor/`, `test(s)/`,
   `e2e/`, `examples/`, `sample(s)/`): `advisory` `file-not-checked` naming the folder. Pass `--include-tests` (Action input
   `include-tests: true`) or point `paths` at it to check it.

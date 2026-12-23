@@ -1031,7 +1031,7 @@ async function renderHelmCharts({ rootDir, mergeBase, changedPaths, baseFiles, h
         const reason = `Helm template: helm template failed (${failed ? failed.error : "unknown error"}); render it in CI and scan the output`;
         markChartTemplatesSkipped(baseFiles, chartDisplay, reason);
         markChartTemplatesSkipped(headFiles, chartDisplay, reason);
-        outcomes.push({ dir: chartDir, chartDisplay, ok: false, why: reason });
+        outcomes.push({ dir: chartDir, chartDisplay, ok: false, why: reason, baseFailed: baseExists && !baseOk });
       }
     }
   } finally {
@@ -1203,7 +1203,7 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
     }
   } else if (chartOutcomes) {
     for (const o of chartOutcomes) {
-      if (!o.ok) notRendered.push({ dir: o.dir, chartDisplay: o.chartDisplay, why: o.why });
+      if (!o.ok) notRendered.push(o);
     }
   }
 
@@ -1233,11 +1233,16 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
       const templatePrefix = hit.chartDisplay ? `${hit.chartDisplay}/templates/` : "templates/";
       if (displayP.startsWith(templatePrefix)) continue;
       if (!chartExtensions.test(path.basename(displayP))) continue;
-      if (!headFacts.skipped) headFacts.skipped = [];
-      headFacts.skipped.push({
+      const skip = {
         path: displayP,
         reason: `Helm chart ${hit.chartDisplay || "."} was not rendered (${hit.why}); a change to ${path.basename(displayP)} can change every manifest`
-      });
+      };
+      if (!headFacts.skipped) headFacts.skipped = [];
+      headFacts.skipped.push(skip);
+      if (hit.baseFailed && await pathExistsAtRef(rootDir, mergeBase, p)) {
+        if (!baseFacts.skipped) baseFacts.skipped = [];
+        baseFacts.skipped.push(skip);
+      }
     }
   }
 

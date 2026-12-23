@@ -633,6 +633,7 @@ export function discoverFiles(dir = ".", opts = {}) {
   const skipped = [];
   const ignored = [];
   const parseErrors = [];
+  const chartInputs = new Map();
   let visitedEntriesCount = 0;
   let fileLimitReached = false;
   let candidateCount = 0;
@@ -641,7 +642,7 @@ export function discoverFiles(dir = ".", opts = {}) {
   let truncationReason = null;
   let defaultIgnoredDirsCount = 0;
 
-  function walk(currentDir, depth) {
+  function walk(currentDir, depth, chartDir = null) {
     if (depth > maxDepth || fileLimitReached) return;
 
     let entries;
@@ -650,6 +651,13 @@ export function discoverFiles(dir = ".", opts = {}) {
     } catch {
       return;
     }
+
+    if (opts.collectChartInputs && entries.some(entry =>
+      entry.isFile() && (entry.name === "Chart.yaml" || entry.name === "Chart.yml")
+    )) {
+      chartDir = path.relative(rootDir, currentDir).replace(/\\/g, "/") || ".";
+    }
+    const templatePrefix = chartDir === "." ? "templates/" : `${chartDir}/templates/`;
 
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
@@ -711,11 +719,16 @@ export function discoverFiles(dir = ".", opts = {}) {
         }
 
         if (depth < maxDepth) {
-          walk(fullPath, depth + 1);
+          walk(fullPath, depth + 1, chartDir);
         }
       } else if (entry.isFile()) {
         const filename = entry.name;
         const relPath = path.relative(rootDir, fullPath).replace(/\\/g, "/");
+
+        if (chartDir !== null && !relPath.startsWith(templatePrefix) &&
+          !normalizedUserIgnores.some(pattern => pattern === relPath || pattern === filename)) {
+          chartInputs.set(relPath, chartDir);
+        }
 
         const isCandidate = isCandidateFile(filename, relPath, fullPath);
 
@@ -896,6 +909,7 @@ export function discoverFiles(dir = ".", opts = {}) {
 
   return {
     files,
+    chartInputs,
     skipped,
     parseErrors,
     ignored,

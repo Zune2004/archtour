@@ -920,17 +920,20 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
     const evalRes = evaluateRules(rulesResult.rules, diff, baseFacts, headFacts, opts);
     findings = evalRes.findings;
   } else {
-    const baseDisc = discoverFiles(baseDir, opts);
+    const discoveryOpts = { ...opts, collectChartInputs: true };
+    const baseDisc = discoverFiles(baseDir, discoveryOpts);
     baseFacts = extractFacts(baseDisc.files, { truncated: baseDisc.truncated, reason: baseDisc.reason, rootDir: baseDir });
 
-    const headDisc = discoverFiles(headDir, opts);
+    const headDisc = discoverFiles(headDir, discoveryOpts);
     headFacts = extractFacts(headDisc.files, { truncated: headDisc.truncated, reason: headDisc.reason, rootDir: headDir });
 
-    candidateFilesCount = (baseDisc.files ? baseDisc.files.length : 0) + (headDisc.files ? headDisc.files.length : 0);
+    const baseChartInputs = baseDisc.chartInputs;
+    const headChartInputs = headDisc.chartInputs;
     candidatePaths = [
-      ...(baseDisc.files ? baseDisc.files.map(f => f.path) : []),
-      ...(headDisc.files ? headDisc.files.map(f => f.path) : [])
+      ...new Set([...baseDisc.files.map(f => f.path), ...baseChartInputs.keys()]),
+      ...new Set([...headDisc.files.map(f => f.path), ...headChartInputs.keys()])
     ];
+    candidateFilesCount = candidatePaths.length;
 
     // Orchestrator (2026-11-27): only walk for linter config files when a tool is imported, and never into
     // node_modules or .git (folder mode runs on whole repositories).
@@ -952,8 +955,7 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
       return out;
     }
     changedPaths = changedBetweenDirs(baseDir, headDir, [
-      ...(baseDisc.files || []).map(f => f.path),
-      ...(headDisc.files || []).map(f => f.path),
+      ...candidatePaths,
       ...listPolicyFiles(baseDir),
       ...listPolicyFiles(headDir),
       ...listLinterConfigFiles(baseDir),
@@ -964,6 +966,29 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
     events = diff.events;
     const evalRes = evaluateRules(rulesResult.rules, diff, baseFacts, headFacts, opts);
     findings = evalRes.findings;
+
+    const baseChartSkips = [];
+    const headChartSkips = [];
+    // A chart file the static scan already skipped as a Helm template (a values.yaml containing {{ }}) is reported once.
+    const templateSkipped = new Set([...(baseFacts.skipped || []), ...(headFacts.skipped || [])]
+      .filter(s => s.reason?.startsWith("Helm template:")).map(s => s.path));
+    for (const file of changedPaths) {
+      const chartDir = headChartInputs.get(file) ?? baseChartInputs.get(file);
+      if (chartDir === undefined || templateSkipped.has(file)) continue;
+      const skip = {
+        path: file,
+        reason: `Helm chart ${chartDir} was not rendered (two-folder mode does not render Helm charts; render it in CI and scan the output)`
+      };
+      if (baseChartInputs.has(file)) baseChartSkips.push(skip);
+      headChartSkips.push(skip);
+    }
+    if (headChartSkips.length > 0) {
+      // Evaluate render coverage separately from static facts, since a chart input can also
+      // parse as a standalone source and its existing rules must still run.
+      const chartCheck = evaluateRules(rulesResult.rules, {},
+        { sources: [], skipped: baseChartSkips }, { skipped: headChartSkips }, opts);
+      findings = findings.concat(chartCheck.findings);
+    }
 
     if (baseDisc.truncated || headDisc.truncated) {
       const unexamined = (baseDisc.unexaminedCount || 0) + (headDisc.unexaminedCount || 0);
