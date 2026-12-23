@@ -769,7 +769,11 @@ test("ci.yml contains pack-install job with required matrix and steps", () => {
   assert.ok(packJob, "pack-install job must exist in ci.yml");
 
   const matrixOs = packJob.strategy?.matrix?.os;
-  assert.deepEqual(matrixOs, ["ubuntu-latest", "macos-latest"], "pack-install matrix must include ubuntu-latest and macos-latest");
+  // macOS runs only on the nightly schedule and by hand (owner, 2026-12-23: GitHub's macOS runners are unreliable).
+  assert.equal(typeof matrixOs, "string", "pack-install matrix os is chosen by an expression");
+  assert.ok(matrixOs.includes('["ubuntu-latest","macos-latest"]'), "scheduled and manual runs include macos-latest");
+  assert.ok(matrixOs.includes("'[\"ubuntu-latest\"]'"), "push and pull_request runs use ubuntu-latest only");
+  assert.ok(matrixOs.includes("event_name == 'schedule'"), "the choice depends on the event");
 
   const steps = packJob.steps || [];
   const testStep = steps.find(s => s.name === "Pack and test installation" || s.run?.includes("npm pack"));
