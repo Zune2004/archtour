@@ -6,7 +6,7 @@
 |------|---------|
 | 0 | OK |
 | 1 | Hard finding (blocking) |
-| 2 | Soft finding (warning) |
+| 2 | Soft finding (blocking, JSON verdict `warning`) |
 | 3 | Config or usage error (prints message on stderr, nothing on stdout, also with `--json`) |
 
 ## For agents
@@ -17,7 +17,7 @@ An agent needs only three commands:
 2. `archtour facts <dir> --json` — extract normalized architecture facts
 3. `archtour help <command>` — get options for any command
 
-The `--json` output always includes `verdict` ("passed" | "warning" | "failed"), `exitCode` (0/1/2/3), and `findings` (array of finding objects).
+A completed `check --json` report includes `verdict` ("passed" | "warning" | "failed"), `exitCode` (0/1/2), and `findings` (array of finding objects).
 
 ---
 
@@ -29,7 +29,7 @@ Architecture guardrails for a change (the CI gate).
 |--------|--------------|
 | `--changed-from <ref>` | Compare working tree against git ref |
 | `--state <dir>` | Check current state of directory |
-| `--strict` | Treat soft findings as hard in --state mode |
+| `--strict` | Use normal exit codes in --state mode (1 for hard, 2 for soft without hard) |
 | `--baseline <file>` | Baseline file for ratchet (default: <dir>/.archtour/baseline.json) |
 | `--exceptions <file>` | Exceptions file (default: <dir>/.archtour/exceptions.yml) |
 | `--max-files <n>` | Maximum candidate files to examine (default: 20000) |
@@ -223,9 +223,9 @@ These values hold when `check` can load the policy of the commit and its parent.
 
 ### PR Override Cross-check and Trust Limit
 
-The bot comment that carries the override record is mutable: anyone with write access to the repository can edit or delete pull request comments, including the bot's, while the comment still shows the bot as author ([GitHub docs, "Managing disruptive comments"](https://docs.github.com/en/communities/moderating-comments-and-conversations/managing-disruptive-comments)). So each `pr-override` event from the record is checked against the approver's own `/archtour override <rule> <full sha>` comment in the same export. A comment matches when it is on the same PR, its `user.login` is the event `author`, its `user.type` is `User`, it parses with `parseOverrideComment`, its comma-separated rule list contains the event's rule, its `sha` is the full event `commit`, and it was created no later than the override `date`. The event's `after` gets `verified` (`"matched"`, `"edited"`, or `"no-comment"`) and `approval` (the matching comment's `html_url` or `null`). An unedited match is preferred, then the earliest `created_at`. `edited` and `no-comment` need a human look.
+The bot comment that carries the override record is mutable: anyone with write access to the repository can edit or delete pull request comments, including the bot's, while the comment still shows the bot as author ([GitHub docs, "Managing disruptive comments"](https://docs.github.com/en/communities/moderating-comments-and-conversations/managing-disruptive-comments)). So each `pr-override` event from the record is checked against the approver's own `/archtour override <rule> <full sha> <reason>` comment in the same export. A comment matches when it is on the same PR, its `user.login` is the event `author`, its `user.type` is `User`, it parses with `parseOverrideComment`, its comma-separated rule list contains the event's rule, its `sha` is the full event `commit`, and it was created no later than the override `date`. The event's `after` gets `verified` (`"matched"`, `"edited"`, or `"no-comment"`) and `approval` (the matching comment's `html_url` or `null`). An unedited match is preferred, then the earliest `created_at`. `edited` and `no-comment` need a human look.
 
-`matched` proves only that the named user posted an unedited `/archtour override <rule> <full sha>` comment on that PR before the recorded time. It does NOT prove that `check` accepted that user: `check` also requires the `archtour-override` label applied by that user, that the user is not the PR author, write permission, and membership of the rule's owner team. A writer can also delete the bot comment (the override then disappears from the log with no trace) or force-push history. So `policy-log` is useful evidence, not tamper-proof evidence.
+`matched` proves only that the named user posted an unedited `/archtour override <rule> <full sha> <reason>` comment on that PR before the recorded time. It does NOT prove that `check` accepted that user: `check` also requires the `archtour-override` label applied by that user, that the user is not the PR author, write permission, and membership of the rule's owner team. A writer can also delete the bot comment (the override then disappears from the log with no trace) or force-push history. So `policy-log` is useful evidence, not tamper-proof evidence.
 
 `author` is the merger for merge commits and the PR author for squash merges (git records who committed, not who approved). The `date` of a `pr-override` is when `check` ran, not when the approval comment was created. Run the log on a full clone (`fetch-depth: 0`) or the shallow-clone warning appears.
 

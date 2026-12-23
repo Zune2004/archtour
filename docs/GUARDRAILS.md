@@ -655,7 +655,7 @@ Protobuf guardrails inspect proto2 and proto3 definition files (`*.proto`) witho
 - `proto.rpc_signature_changed`: RPC request, response, or streaming signature changed (`soft`).
 - `proto.service_removed`: Entire gRPC service was removed (`soft`).
 - `proto.enum_value_removed`: Value removed from an enum (`warn`).
-- `proto.enum_number_changed`: Number changed for an enum value (`warn`).
+- `proto.enum_number_changed`: Number changed for an enum value (event only, no recommended rule).
 - `proto.package_changed`: Package declaration changed (`warn`).
 - `proto.required_added`: New required field added or existing field changed to required (`warn`).
 
@@ -737,10 +737,10 @@ Candidate architecture files that cannot be scanned (e.g. Helm templates or file
 - **Changed file in a folder skipped by default** (dot-folders, `build/`, `out/`, `dist/`, `target/`, `vendor/`, `test(s)/`,
   `e2e/`, `examples/`, `sample(s)/`): `advisory` `file-not-checked` naming the folder. Pass `--include-tests` (Action input
   `include-tests: true`) or point `paths` at it to check it.
-- **Existing file that parsed in base and is now skipped or unparsable in head:** `advisory` `file-not-checked` plus the `soft` `parse-error-head` finding (see 7.8). Removals from that file are not reported as removed.
+- **Existing file that parsed in base and is now skipped or unparsable in head:** `advisory` `file-not-checked` plus the `soft` `parse-error-head` finding (see 8.8). Removals from that file are not reported as removed.
 - **Base version skipped for size or unparsable, head version parsed:** blocking `soft` `file-not-checked` stating that the base version was not checked, so removals cannot be detected. Without it, a 6 MB base spec cut down to a handful of routes passed with no finding at all.
 
-A skip never turns a check into a pass: every `soft` case exits 2.
+In a comparison, an active `soft` finding exits 2 unless a `hard` finding takes precedence.
 
 A renamed file inherits its base content only from a path the check reads. Renaming an unchecked file (for example
 `docker-compose.yml.dist`) to a checked name is treated as adding a new file, so everything in it is checked.
@@ -1022,7 +1022,7 @@ A comment matches when it is on the same PR (`issue_url`), `user.login` equals t
 
 **Trust limit**: a bot comment is mutable. Anyone with write access to the repository can edit or delete pull request comments, including the bot's, and the comment keeps showing the bot as its author ([GitHub docs, "Managing disruptive comments"](https://docs.github.com/en/communities/moderating-comments-and-conversations/managing-disruptive-comments)). That is why every override is checked against the approver's own comment, and why `edited` and `no-comment` need a human look: they mean the bot record is not backed by an unedited approval comment. Protect workflow changes too (for example, with `CODEOWNERS` on `.github/`), because anyone who can run a workflow can post as the bot.
 
-`matched` proves only that the named user posted an unedited `/archtour override <rule> <full sha>` comment on that PR before the recorded time. It does NOT prove that `check` accepted that user: `check` also requires the `archtour-override` label applied by that user, that the user is not the PR author, write permission, and membership of the rule's owner team. A writer can also delete the bot comment (the override then disappears from the log with no trace) or force-push history. So `policy-log` is useful evidence, not tamper-proof evidence.
+`matched` proves only that the named user posted an unedited `/archtour override <rule> <full sha> <reason>` comment on that PR before the recorded time. It does NOT prove that `check` accepted that user: `check` also requires the `archtour-override` label applied by that user, that the user is not the PR author, write permission, and membership of the rule's owner team. A writer can also delete the bot comment (the override then disappears from the log with no trace) or force-push history. So `policy-log` is useful evidence, not tamper-proof evidence.
 
 `author` is the merger for merge commits and the PR author for squash merges: git records who committed, not who approved. The `date` of a `pr-override` is when `check` ran, not when the approval comment was created; the override's `commit` is the PR head SHA, which does not exist on `main` after a squash merge.
 

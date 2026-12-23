@@ -22,15 +22,15 @@ Description: Blocks risky pull requests: dropped columns, breaking API changes, 
 - npm: `npx archtour check --changed-from origin/main .` (https://www.npmjs.com/package/archtour)
 
 ### 3 Concrete Blocked Changes:
-1. **SQL Migrations & Prisma:** Blocks `DROP COLUMN` or `DROP TABLE` without migration review, unsafe `NOT NULL` without `DEFAULT` on populated tables, and index creation on PostgreSQL without `CONCURRENTLY` (which locks writes). Also flags hard failures if an already-applied migration file was edited in the PR.
-2. **API Contracts (OpenAPI, GraphQL, Protobuf):** Blocks deleted REST routes, removed OpenAPI security schemes (`security: []`), new required body parameters, breaking GraphQL type/field removals, and Protobuf field number reuse or unreserved removals.
+1. **SQL Migrations & Prisma:** Blocks `DROP COLUMN` or `DROP TABLE` without migration review. Warns about unsafe `NOT NULL` without `DEFAULT` on populated tables and index creation on existing PostgreSQL tables without `CONCURRENTLY` (which locks writes). Also flags hard failures if an already-applied migration file was edited in the PR.
+2. **API Contracts (OpenAPI, GraphQL, Protobuf):** Blocks deleted REST routes, removed OpenAPI security schemes (`security: []`), breaking GraphQL type/field removals, and Protobuf field number reuse or unreserved removals. Warns about new required body parameters.
 3. **Containers & Infrastructure:** Blocks privileged containers (`privileged: true`), `/var/run/docker.sock` mounts, Kubernetes root execution (`runAsUser: 0`), and Terraform plans dropping stateful databases (RDS, Cloud SQL, DynamoDB) or opening `0.0.0.0/0` security group ingress.
 
 ### Why not just use existing single-purpose tools?
 Single-purpose linters exist (Squawk for Postgres, oasdiff for OpenAPI, buf for Protobuf). But polyglot teams end up stitching together disjointed GitHub Actions and fragile CODEOWNERS rules. Archtour provides:
 - **One required status check** and one clean PR comment summary across formats.
 - **Base-branch policy enforcement (`--policy-from base`):** A PR cannot approve itself or weaken its own rules.
-- **Auditable ownership & escape valves:** Rule-level owners (`owners: ["@team"]`), temporary expiring exceptions (`.archtour/exceptions.yml`, max 365 days), PR comments for owner overrides (`/archtour override <ruleId> <reason>`), and a technical debt ratchet (`.archtour/baseline.json`).
+- **Auditable ownership & escape valves:** Rule-level owners (`owners: ["@team"]`), temporary expiring exceptions (`.archtour/exceptions.yml`, max 365 days), PR comments for owner overrides (`/archtour override <ruleId> <full head sha> <reason>`), and a technical debt ratchet (`.archtour/baseline.json`).
 
 ### Under the hood:
 - Pure Node.js offline execution. No remote cloud calls, no external analytics, no tokens required.
@@ -63,7 +63,7 @@ Blocks risky pull requests: dropped columns, breaking API changes, privileged co
 ✨ **What You Get:**
 - 🛡️ **One Required Check:** Deterministic gating across SQL migrations, Prisma, OpenAPI, GraphQL, Protobuf, Kubernetes, and Terraform plans.
 - 🔒 **Base Policy Gate:** Policies are evaluated against the base branch (`--policy-from base`), preventing PRs from weakening rules or self-approving.
-- 👥 **Rule Owners & Overrides:** Route breaking changes to named team owners; authorized owners can unblock soft warnings with `/archtour override <ruleId> <reason>`.
+- 👥 **Rule Owners & Overrides:** Route breaking changes to named team owners; authorized owners can unblock soft warnings with `/archtour override <ruleId> <full head sha> <reason>`.
 - ⏳ **Expiring Exceptions:** Declare exemptions in `.archtour/exceptions.yml` with mandatory reason, owner, and max 365-day expiry.
 - 📉 **Technical Debt Ratchet:** Lock in baseline violation counts so existing debt is grandfathered and can only decrease.
 - ⚡ **Git Fast Path:** `--changed-from origin/main` checks only changed files with blob-SHA caching for large repos.
