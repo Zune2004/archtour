@@ -199,8 +199,6 @@ See [`docs/GUARDRAILS.md`](https://github.com/Zune2004/archtour/blob/main/docs/G
 | **Kubernetes** (`.yaml`) | Privileged containers, running as root (`runAsUser: 0`, or no `runAsNonRoot: true`, so every new workload must set it), hostPath volume mounts, removing Ingress TLS, exposing services via LoadBalancer or NodePort. | Allowing privilege escalation, adding Linux capabilities, external registry, removing resource limits, new containers without limits. |
 | **Terraform Plans** (`tfplan.json`) | Deleting stateful databases (RDS, Cloud SQL, DynamoDB), replacing stateful databases, public security group ingress (`0.0.0.0/0`), public S3 buckets, disabled encryption or deletion protection. | Deleting non-stateful resources, wildcard IAM policies. |
 
-See the [measured precision](https://github.com/Zune2004/archtour/blob/main/docs/PRECISION.md) from the history audit.
-
 ## Big repositories
 
 For large monorepos and enterprise codebases:
@@ -231,6 +229,8 @@ Known gaps (the check does not see these changes):
 A new or edited file that Archtour cannot read (a Helm template, a file over the size cap, a UTF-16 file) blocks the PR with a soft `changed-file-not-checked` finding: its rules did not run, so it is never reported as "nothing found". If you render Helm charts and scan the output in another step, lower that rule to `advisory` in the base branch's `.archtour/rules.yml` (see [GUARDRAILS 8.7](https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#file-not-checked)).
 
 ## How it compares
+
+How often its blocking findings were wrong on real repositories: see the [measured precision](https://github.com/Zune2004/archtour/blob/main/docs/PRECISION.md) from the history audit.
 
 Specialist tools go deeper on one format each. Archtour is the merge gate around them: one required check across
 migrations and API specs, with base-branch policy, named owners, overrides bound to the head commit, expiring exceptions
