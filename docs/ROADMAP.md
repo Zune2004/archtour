@@ -38,6 +38,12 @@ Archtour is **one required check that blocks breaking database and API contract 
   rules, extends, baseline; `weakened` exactly as `check` judges loosening), PR overrides from the Archtour PR comment
   checked against the approver's own comment, and warnings whenever the log may be incomplete. Reviewed twice (review
   15 and 16) before release.
+- **Unreleased (on main, after 0.6.0):**
+  - Report edits to Helm helper templates and same-size edits to oversized files in two-folder checks.
+  - Report added, edited, or removed non-template Helm chart files as not checked in two-folder comparisons.
+  - Report edits to non-template files or files over the size cap already skipped in base as advisory `file-not-checked`, subject to the base policy. Edits to files skipped as Helm templates still block by default.
+  - `check --help` and CLI docs now list `--owner-teams` and `--override-permission`, and docs match the CLI.
+  - Internal: macOS CI jobs run nightly and on demand only because GitHub macOS runners were unavailable, and the timing tests use CPU time.
 
 ### What is explicitly NOT planned
 - **Module and import-boundary rules:** No language-level layer or import graph linting (TypeScript, JavaScript, Python, Go, Java, C#). Use existing specialized tools instead:
@@ -50,6 +56,7 @@ Archtour is **one required check that blocks breaking database and API contract 
 ### Next
 - policy-log adoption test (owner, 01-12): continue if by 2026-12-15 at least 2 of 5 platform/security engineers would run it monthly and name who receives it, or anyone outside the owner opens an issue or PR about it; freeze (no new features) if none; deprecate in 0.7 if `check` itself has no external user by 2026-12-31.
   - **Result (owner, 2026-12-21): FREEZE.** No engineer answers and no outside issue or PR by the 15-12 checkpoint; the interviews were skipped. `policy-log` stays in 0.6.0 as experimental: bug fixes only, no new features. The 31-12 test for `check` is unchanged.
+- The 31-12 `check` external-user test is unchanged. The entries under Unreleased are not in a release yet.
 
 ---
 
