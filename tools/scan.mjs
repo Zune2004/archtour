@@ -176,6 +176,23 @@ export function isCandidateSource(filePath, opts = {}) {
   return isCandidateFile(filename, norm, norm);
 }
 
+function oversizedFingerprint(fullPath, size) {
+  const hash = crypto.createHash("sha256");
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const fd = fs.openSync(fullPath, "r");
+  try {
+    for (let offset = 0; offset < size;) {
+      const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
+      if (!count) break;
+      hash.update(buffer.subarray(0, count));
+      offset += count;
+    }
+    return `size:${size}:${hash.digest("hex")}`;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function scanRepo(dir = ".", opts = {}) {
   const rootDir = path.resolve(dir);
   if (!fs.existsSync(rootDir)) {
@@ -730,9 +747,9 @@ export function discoverFiles(dir = ".", opts = {}) {
           chartInputs.set(relPath, chartDir);
         }
 
-        const isCandidate = isCandidateFile(filename, relPath, fullPath);
-
-        if (!isCandidate) continue;
+        const isHelper = chartDir !== null && relPath.startsWith(templatePrefix) && /\.tpl$/i.test(filename);
+        if (!isHelper && !isCandidateFile(filename, relPath, fullPath)) continue;
+        if (isHelper && normalizedUserIgnores.some(pattern => pattern === relPath || pattern === filename)) continue;
 
         candidateCount++;
         if (candidateCount > maxCandidates) {
@@ -765,6 +782,12 @@ export function discoverFiles(dir = ".", opts = {}) {
 
         const maxAllowed = isTfCandidate ? Math.max(50 * 1024 * 1024, getMaxFileBytes()) : maxCandidateSize;
         if (stat.size > maxAllowed) {
+          let fingerprint;
+          try {
+            fingerprint = oversizedFingerprint(fullPath, stat.size);
+          } catch (err) {
+            parseErrors.push({ path: relPath, error: err.message });
+          }
           const capMb = isTfCandidate ? Math.max(50, getMaxFileMb()) : getMaxFileMb();
           const reason = `File size exceeds ${capMb} MB limit (${(stat.size / (1024 * 1024)).toFixed(1)} MB)`;
           skipped.push({
@@ -777,7 +800,7 @@ export function discoverFiles(dir = ".", opts = {}) {
             content: "",
             skipped: true,
             reason,
-            fingerprint: `size:${stat.size}`
+            fingerprint
           });
           continue;
         }
@@ -798,14 +821,14 @@ export function discoverFiles(dir = ".", opts = {}) {
         }
 
         // Prisma
-        if (/\.prisma$/i.test(filename) || (/model\s+[A-Za-z0-9_-]+\s*\{/i.test(content) && !/version\s*:/i.test(content))) {
+        if (!isHelper && (/\.prisma$/i.test(filename) || (/model\s+[A-Za-z0-9_-]+\s*\{/i.test(content) && !/version\s*:/i.test(content)))) {
           files.push({ path: relPath, fullPath, content, kind: "Database" });
           continue;
         }
 
         // OpenAPI YAML & Kubernetes YAML
-        if (/\.ya?ml$/i.test(filename)) {
-          if (isHelmTemplate(relPath, content, fullPath, rootDir)) {
+        if (isHelper || /\.ya?ml$/i.test(filename)) {
+          if (isHelper || isHelmTemplate(relPath, content, fullPath, rootDir)) {
             const reason = "Helm template: render with `helm template` and scan the output";
             const helmChart = hasChartAncestor(fullPath, rootDir);
             skipped.push({

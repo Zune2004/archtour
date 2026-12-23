@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Report edits to Helm helper templates and same-size edits to oversized files in two-folder checks.
 - Report added, edited, or removed non-template Helm chart files as not checked in two-folder comparisons.
 - Report edits to non-template files or files over the size cap already skipped in base as advisory `file-not-checked`, subject to the base policy. Edits to files skipped as Helm templates still block by default.
 
