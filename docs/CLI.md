@@ -54,6 +54,8 @@ Architecture guardrails for a change (the CI gate).
 | `--override <rule>` | Override a soft finding (repeatable) |
 | `--override-by <user>` | Override author |
 | `--override-reason <text>` | Override reason |
+| `--owner-teams <teams>` | Comma-separated teams of the override author |
+| `--override-permission <permission>` | Repository permission for rules without owners (write, maintain, admin) |
 | `--override-sha <sha>` | Override commit SHA |
 | `--pr-author <user>` | PR author |
 | `--policy-from <base\|head>` | Base or head policy to use |

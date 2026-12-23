@@ -1463,6 +1463,8 @@ function printCheckHelp() {
   console.log("  --override <rule>           Override a soft finding (repeatable)");
   console.log("  --override-by <user>        Override author");
   console.log("  --override-reason <text>    Override reason");
+  console.log("  --owner-teams <teams>       Comma-separated teams of the override author");
+  console.log("  --override-permission <permission>  Repository permission for rules without owners (write, maintain, admin)");
   console.log("  --override-sha <sha>        Override commit SHA");
   console.log("  --pr-author <user>          PR author");
   console.log("  --policy-from <base|head>   Base or head policy to use");
