@@ -61,6 +61,8 @@ Architecture guardrails for a change (the CI gate).
 | `--policy-from <base\|head>` | Base or head policy to use |
 | `--head-sha <sha>` | Head commit SHA |
 
+An exception can set `file: "dev/**"` next to `target` to limit it to matching repository-relative paths. Use `/` as the separator. All source files in a merged finding must match, and findings without a source file cannot use a file-scoped exception. An empty or non-string `file` exits with code `3`. When an exception omits `file` and covers more than one file, `check` prints a warning to stderr without changing the exit code.
+
 ---
 
 ## baseline

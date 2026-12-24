@@ -1465,7 +1465,8 @@ export function diffSqlFacts(base = {}, head = {}, events = [], isTruncated = fa
   const headMap = new Map(headSources.map(s => [s.path, s]));
   const gitRenames = head._renames || base._renames || new Map();
 
-  const missingInHead = baseSources.filter(b => !headMap.has(b.path));
+  // An unchanged down.sql that just got its up.sql is now a rollback file, not a deleted migration.
+  const missingInHead = baseSources.filter(b => !headMap.has(b.path) && head._pairedRollbacks?.get(b.path) !== b.content);
   const newInHead = headSources.filter(h => !baseMap.has(h.path));
 
   const renamePairings = new Map(); // headPath -> baseSrc

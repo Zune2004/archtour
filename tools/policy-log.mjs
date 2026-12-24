@@ -117,6 +117,11 @@ function canonicalJson(value) {
   return JSON.stringify(canonical(value));
 }
 
+// `file:` is part of an exception's identity: dropping or widening it shows as one exception removed and a wider one added.
+function exceptionKey(entry) {
+  return `${entry.rule} ${entry.target}${typeof entry.file === "string" ? ` file:${entry.file}` : ""}`;
+}
+
 function parseExceptionsContent(content) {
   let doc;
   try {
@@ -140,14 +145,14 @@ function parseExceptionsContent(content) {
     if (typeof item.rule !== "string" || typeof item.target !== "string") {
       return { error: "exception entry needs a rule and a target" };
     }
-    const key = `${item.rule} ${item.target}`;
+    const key = exceptionKey(item);
     const value = {
       reason: item.reason === undefined ? null : item.reason,
       owner: item.owner === undefined ? null : item.owner,
       expires: item.expires === undefined ? null : item.expires
     };
     map.set(key, value);
-    list.push({ rule: item.rule, target: item.target, ...value });
+    list.push({ rule: item.rule, target: item.target, ...(typeof item.file === "string" ? { file: item.file } : {}), ...value });
   }
   return { value: { map, list } };
 }
@@ -1081,11 +1086,11 @@ export async function auditLog(repoDir = ".", opts = {}) {
         if (!entry) continue;
         if (change.kind === "exception-added" || change.kind === "exception-changed" || change.kind === "exception-removed") {
           const rule = change.key.split(" ")[0];
-          const target = change.key.split(" ").slice(1).join(" ");
+          const [, target, file] = /^(.*?)(?: file:(.*))?$/.exec(change.key.split(" ").slice(1).join(" "));
           if (entry.ruleId !== rule) continue;
           if (entry.type !== "exception-added" && entry.type !== "exception-extended") continue;
-          const targetMatch = String(entry.description || "").match(/target:\s*"([^"]*)"/);
-          if (!targetMatch || targetMatch[1] !== target) continue;
+          const targetMatch = String(entry.description || "").match(/target:\s*"([^"]*)"(?:, file: "([^"]*)")?/);
+          if (!targetMatch || targetMatch[1] !== target || targetMatch[2] !== file) continue;
           return entry;
         }
         if (change.kind === "extends-changed") {
@@ -1267,10 +1272,11 @@ export async function auditLog(repoDir = ".", opts = {}) {
   }
 
   const currentExceptions = tipExceptions.list.map((entry) => {
-    const key = `${entry.rule} ${entry.target}`;
+    const key = exceptionKey(entry);
     return {
       rule: entry.rule,
       target: entry.target,
+      ...(entry.file ? { file: entry.file } : {}),
       reason: entry.reason,
       owner: entry.owner,
       expires: entry.expires,

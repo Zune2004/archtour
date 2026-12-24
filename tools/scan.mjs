@@ -94,36 +94,76 @@ function stripYamlComment(line) {
   return line;
 }
 
-export function isHelmTemplate(filePath, content, fullPath = null, rootDir = null, ignoreCharts = null) {
-  // No template syntax = plain YAML, wherever it lives: adding a Chart.yaml must not hide an ordinary manifest from the check.
-  if (typeof content !== "string" || !content.includes("{{")) return false;
-  // Go-template actions outside comment lines: {{ .Values.x }}, {{- include ... }}, {{ if }}, {{ end }}, {{ $var }}.
-  // Templates often still parse as (meaningless) YAML, so parsing alone cannot tell them apart. A `{{ wiki }}` comment or a
-  // "{{token}}" placeholder in a description is not a template.
-  const code = content.split(/\r?\n/).map(stripYamlComment).filter((line) => !/^\s*$/.test(line)).join("\n");
-  if (/\{\{-?\s*(?:\.|\$|include\b|template\b|if\b|else\b|end\b|range\b|with\b|define\b|block\b|toYaml\b|tpl\b|printf\b|required\b|default\b|lookup\b)/.test(code)) {
-    return true;
+const isMap = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const isKubernetes = doc => isMap(doc) && typeof doc.apiVersion === "string" && typeof doc.kind === "string";
+const isComposeName = filename => /^(?:docker-compose|compose).*\.ya?ml$/i.test(filename);
+const isOpenApiName = filename => /^(?:openapi|swagger).*\.ya?ml$/i.test(filename);
+const pipelineKeys = ["stages", "jobs", "pipelines", "parameters"];
+
+export function classifyYaml(filePath, content, object = null) {
+  const filename = filePath.split(/[\\/]/).pop();
+  let docs;
+  try {
+    if (object !== null) {
+      docs = [object];
+    } else {
+      docs = YAML.parseAllDocuments(content, { logLevel: "error", merge: true }).map(doc => {
+        if (doc.errors.length) throw doc.errors[0];
+        return doc.toJSON();
+      });
+    }
+  } catch {
+    // With no parsed shape, keep the old routing so the same parser can report the error.
+    if (isComposeName(filename) || /^\s*services\s*:/m.test(content)) return "Services";
+    if (isOpenApiName(filename) || /^\s*(?:openapi|swagger)\s*:/m.test(content)) return "API";
+    if (/^\s*apiVersion\s*:/m.test(content) && /^\s*kind\s*:/m.test(content)) return "Kubernetes";
+    return null;
   }
+
+  if (docs.some(isKubernetes)) return "Kubernetes";
+  if (isComposeName(filename) || docs.some(doc => isMap(doc?.services) &&
+      !pipelineKeys.some(key => Object.hasOwn(doc, key)) &&
+      Object.values(doc.services).some(service => isMap(service) &&
+        (typeof service.image === "string" || Object.hasOwn(service, "build"))))) return "Services";
+  if (docs.some(doc => isMap(doc) && !isMap(doc.openapi) && !isMap(doc.swagger) && (Object.hasOwn(doc, "openapi") || Object.hasOwn(doc, "swagger")))) return "API";
+  return null;
+}
+
+export function isHelmTemplate(filePath, content, fullPath = null, rootDir = null, ignoreCharts = null) {
+  // No template syntax = plain YAML, wherever it lives.
+  if (typeof content !== "string" || !content.includes("{{")) return false;
   const norm = (fullPath || filePath || "").replace(/\\/g, "/");
   const parts = norm.split("/");
   const templatesIdx = parts.lastIndexOf("templates");
-  if (templatesIdx !== -1 && templatesIdx < parts.length - 1) {
-    if (hasChartAncestor(fullPath || filePath, rootDir, ignoreCharts)) return true;
-  }
+  if (templatesIdx !== -1 && templatesIdx < parts.length - 1 &&
+      hasChartAncestor(fullPath || filePath, rootDir, ignoreCharts)) return true;
 
-  if (typeof content === "string" && content.includes("{{")) {
-    // parseAllDocuments, not parse: YAML.parse throws on any multi-document file (`---`), which made every such manifest "Helm"
-    try {
-      const docs = YAML.parseAllDocuments(content, { logLevel: "error", merge: true });
-      for (const d of docs) {
-        if (d && d.errors && d.errors.length > 0) return true;
+  // Ignore YAML comments without changing offsets into the original source.
+  const code = content.replace(/[^\n]+/g, line => stripYamlComment(line).padEnd(line.length));
+  const actions = [...code.matchAll(/\{\{-?\s*(?:\.|\$|include\b|template\b|if\b|else\b|end\b|range\b|with\b|define\b|block\b|toYaml\b|tpl\b|printf\b|required\b|default\b|lookup\b)/g)];
+
+  try {
+    const docs = YAML.parseAllDocuments(content, { logLevel: "error", merge: true });
+    if (docs.some(doc => doc.errors.length)) return true;
+    if (!actions.length) return false;
+
+    const literalRanges = [];
+    for (const doc of docs) {
+      if (!YAML.isMap(doc.contents) || typeof doc.get("apiVersion") !== "string" ||
+          !["ConfigMap", "Secret"].includes(doc.get("kind"))) continue;
+      const data = doc.get("data", true);
+      if (!YAML.isMap(data)) continue;
+      for (const { value } of data.items) {
+        if (YAML.isScalar(value) && value.type !== "PLAIN" && typeof value.value === "string") {
+          literalRanges.push(value.range);
+        }
       }
-    } catch {
-      return true;
     }
+    return actions.some(action => !literalRanges.some(([start, end]) =>
+      action.index >= start && action.index + action[0].length <= end));
+  } catch {
+    return true;
   }
-
-  return false;
 }
 
 export function isCandidateFile(filename, relPath = "", fullPath = "") {
@@ -814,28 +854,25 @@ export function discoverFiles(dir = ".", opts = {}) {
           continue;
         }
 
-        // Docker compose
-        if (/^(?:docker-compose.*|compose.*)\.ya?ml$/i.test(filename) || (/\.ya?ml$/i.test(filename) && /^\s*services\s*:/m.test(content))) {
-          files.push({ path: relPath, fullPath, content, kind: "Services" });
+        const isYaml = /\.ya?ml$/i.test(filename);
+        const yamlKind = isYaml ? classifyYaml(relPath, content) : null;
+
+        if (yamlKind === "Services") {
+          files.push({ path: relPath, fullPath, content, kind: yamlKind });
           continue;
         }
 
-        // Prisma
-        if (!isHelper && (/\.prisma$/i.test(filename) || (/model\s+[A-Za-z0-9_-]+\s*\{/i.test(content) && !/version\s*:/i.test(content)))) {
+        if (!isHelper && !yamlKind &&
+            (/\.prisma$/i.test(filename) || (/model\s+[A-Za-z0-9_-]+\s*\{/i.test(content) && !/version\s*:/i.test(content)))) {
           files.push({ path: relPath, fullPath, content, kind: "Database" });
           continue;
         }
 
-        // OpenAPI YAML & Kubernetes YAML
-        if (isHelper || /\.ya?ml$/i.test(filename)) {
+        if (isHelper || isYaml) {
           if (isHelper || isHelmTemplate(relPath, content, fullPath, rootDir)) {
             const reason = "Helm template: render with `helm template` and scan the output";
             const helmChart = hasChartAncestor(fullPath, rootDir);
-            skipped.push({
-              path: relPath,
-              reason,
-              helmChart
-            });
+            skipped.push({ path: relPath, reason, helmChart });
             files.push({
               path: relPath,
               fullPath,
@@ -845,26 +882,8 @@ export function discoverFiles(dir = ".", opts = {}) {
               helmChart,
               fingerprint: crypto.createHash("sha1").update(content).digest("hex")
             });
-            continue;
-          }
-
-          const isOpenApiName = /^(?:openapi.*|swagger.*)\.ya?ml$/i.test(filename);
-          let doc;
-          try {
-            doc = YAML.parse(content, { merge: true, logLevel: "error" });
-          } catch {
-            if (/^\s*apiVersion\s*:/m.test(content) && /^\s*kind\s*:/m.test(content)) {
-              files.push({ path: relPath, fullPath, content, kind: "Kubernetes" });
-            }
-            continue;
-          }
-          if (doc && typeof doc === "object" && !Array.isArray(doc) && ("openapi" in doc || "swagger" in doc)) {
-            files.push({ path: relPath, fullPath, content, kind: "API" });
-            continue;
-          }
-          if (/^\s*apiVersion\s*:/m.test(content) && /^\s*kind\s*:/m.test(content)) {
-            files.push({ path: relPath, fullPath, content, kind: "Kubernetes" });
-            continue;
+          } else if (yamlKind) {
+            files.push({ path: relPath, fullPath, content, kind: yamlKind });
           }
           continue;
         }

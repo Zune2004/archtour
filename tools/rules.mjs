@@ -670,6 +670,13 @@ export function loadExceptionsFile(filePath, opts = {}) {
       throw error;
     }
 
+    if (item.file !== undefined && (typeof item.file !== "string" || !item.file.trim())) {
+      const error = new Error(`Invalid exception entry in "${filePath}" at line ${line}: "file" must be a non-empty string`);
+      error.exitCode = 3;
+      throw error;
+    }
+    const fileGlob = item.file?.trim().replace(/\\/g, "/");
+
     const isExpired = item.expires < todayStr;
 
     exceptions.push({
@@ -680,6 +687,7 @@ export function loadExceptionsFile(filePath, opts = {}) {
       expires: item.expires.trim(),
       line,
       file: filePath,
+      fileGlob,
       expired: isExpired
     });
   }
@@ -692,7 +700,7 @@ export function loadExceptionsFile(filePath, opts = {}) {
  * - Unexpired exception turns a matching finding into excepted.
  * - Expired exception adds an exception-expired finding (level warn).
  */
-export function applyExceptions(findings = [], exceptions = []) {
+export function applyExceptions(findings = [], exceptions = [], warnings = []) {
   for (const ex of exceptions) {
     if (ex.expired) {
       findings.push({
@@ -704,25 +712,37 @@ export function applyExceptions(findings = [], exceptions = []) {
         docs: null,
         source: { file: ex.file, line: ex.line }
       });
-    } else {
-      for (const f of findings) {
-        if (f.excepted) continue;
-        // Match rule: exact match, alsoMatched, or tool wildcard from SUPPORTED_TOOLS
-        const toolPrefix = String(f.ruleId).split("/")[0];
-        const ruleMatch = ex.rule === f.ruleId ||
-          (Array.isArray(f.alsoMatched) && f.alsoMatched.includes(ex.rule)) ||
-          (SUPPORTED_TOOLS.includes(toolPrefix) && ex.rule === `${toolPrefix}/*`);
-        if (!ruleMatch) continue;
+      continue;
+    }
 
-        const entityId = f.event?.entityId || "";
-        const entityName = (typeof f.event?.after === "string" ? f.event.after : typeof f.event?.before === "string" ? f.event.before : "") || entityId.replace(/^[^:]+:/, "");
+    const coveredFiles = new Set();
+    for (const f of findings) {
+      if (f.excepted) continue;
+      const toolPrefix = String(f.ruleId).split("/")[0];
+      const ruleMatch = ex.rule === f.ruleId ||
+        (Array.isArray(f.alsoMatched) && f.alsoMatched.includes(ex.rule)) ||
+        (SUPPORTED_TOOLS.includes(toolPrefix) && ex.rule === `${toolPrefix}/*`);
+      if (!ruleMatch) continue;
 
-        const targetMatch = ex.target === "*" || matchGlob(entityId, ex.target) || matchGlob(entityName, ex.target);
-        if (targetMatch) {
-          f.excepted = true;
-          f.exception = ex;
-        }
+      const entityId = f.event?.entityId || "";
+      const entityName = (typeof f.event?.after === "string" ? f.event.after : typeof f.event?.before === "string" ? f.event.before : "") || entityId.replace(/^[^:]+:/, "");
+      if (ex.target !== "*" && !matchGlob(entityId, ex.target) && !matchGlob(entityName, ex.target)) continue;
+
+      const files = [f.source, ...(f.sources || [])]
+        .filter(source => source?.file)
+        .map(source => source.file.replace(/\\/g, "/"));
+      if (ex.fileGlob !== undefined) {
+        if (files.length === 0 || !files.every(file => matchGlob(file, ex.fileGlob))) continue;
+      } else {
+        for (const file of files) coveredFiles.add(file);
       }
+
+      f.excepted = true;
+      f.exception = ex;
+    }
+
+    if (coveredFiles.size >= 2) {
+      warnings.push(`Warning: Exception for rule "${ex.rule}" (target: "${ex.target}") covers findings in ${coveredFiles.size} files: ${[...coveredFiles].sort().join(", ")}. Consider adding "file:" glob to limit scope.`);
     }
   }
 }
@@ -880,6 +900,32 @@ export function applyOverrides(findings = [], rules = [], opts = {}) {
 /**
  * Evaluates rules against diff events.
  */
+const explicitPodSecurityEvents = new Set([
+  "k8s.privileged_enabled",
+  "k8s.privilege_escalation_allowed",
+  "k8s.run_as_root",
+  "k8s.host_network_enabled",
+  "k8s.host_pid_enabled",
+  "k8s.host_ipc_enabled",
+  "k8s.host_path_added",
+  "k8s.capability_added"
+]);
+
+// Kubernetes Pod Security Standards baseline capability allowlist.
+const baselineCapabilities = new Set([
+  "AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD",
+  "NET_BIND_SERVICE", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"
+]);
+
+function isExplicitPodSecurityEvent(event) {
+  if (!explicitPodSecurityEvents.has(event.type)) return false;
+  if (event.type === "k8s.run_as_root") return event.after === "runAsUser: 0";
+  if (event.type === "k8s.capability_added") {
+    return !baselineCapabilities.has(event.after.toUpperCase().replace(/^CAP_/, ""));
+  }
+  return true;
+}
+
 export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headFacts = {}, opts = {}) {
   const findings = [];
   const events = diffResult.events || [];
@@ -901,6 +947,8 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
     const file = ev.source?.file;
     const key = entityFileKey(ev.entityId, file);
     const entity = (file && (headEntitiesByFile.get(key) || baseEntitiesByFile.get(key))) || headEnt || baseEnt;
+
+    if (entity?.attrs?.explicitSecurityOnly && !isExplicitPodSecurityEvent(ev)) continue;
 
     for (const rule of rules) {
       if (rule.level === "off") continue;
@@ -1642,37 +1690,44 @@ export function diffPolicy(baseDir, headDir, opts = {}) {
     return Array.isArray(r.owners) ? r.owners : (r.owners ? [r.owners] : []);
   };
 
+  const sameExceptionTarget = (a, b) => a.rule === b.rule && a.target === b.target;
+  const describeTarget = ex => `target: "${ex.target}"` + (ex.fileGlob === undefined ? "" : `, file: "${ex.fileGlob}"`);
+
   for (const hEx of headExceptions) {
-    const bEx = baseExceptions.find(b => b.rule === hEx.rule && b.target === hEx.target);
+    // An unscoped base entry already covers a scoped entry for the same target.
+    const bEx = baseExceptions.reduce((latest, base) => {
+      if (!sameExceptionTarget(base, hEx) || (base.fileGlob !== undefined && base.fileGlob !== hEx.fileGlob)) return latest;
+      return !latest || base.expires > latest.expires ? base : latest;
+    }, undefined);
     const ruleOwners = findRuleOwners(hEx.rule);
     const owners = ruleOwners.length > 0 ? ruleOwners : (hEx.owner ? [hEx.owner] : []);
     if (!bEx) {
       loosening.push({
         type: "exception-added",
         ruleId: hEx.rule,
-        description: `Exception added for rule "${hEx.rule}" (target: "${hEx.target}", expires: ${hEx.expires})`,
+        description: `Exception added for rule "${hEx.rule}" (${describeTarget(hEx)}, expires: ${hEx.expires})`,
         owners
       });
-      allChanges.push(`Exception added for rule "${hEx.rule}" (target: "${hEx.target}", expires: ${hEx.expires})`);
+      allChanges.push(`Exception added for rule "${hEx.rule}" (${describeTarget(hEx)}, expires: ${hEx.expires})`);
     } else {
       if (hEx.expires > bEx.expires) {
         loosening.push({
           type: "exception-extended",
           ruleId: hEx.rule,
-          description: `Exception extended for rule "${hEx.rule}" (target: "${hEx.target}", ${bEx.expires} -> ${hEx.expires})`,
+          description: `Exception extended for rule "${hEx.rule}" (${describeTarget(hEx)}, ${bEx.expires} -> ${hEx.expires})`,
           owners
         });
-        allChanges.push(`Exception extended for rule "${hEx.rule}" (target: "${hEx.target}", ${bEx.expires} -> ${hEx.expires})`);
+        allChanges.push(`Exception extended for rule "${hEx.rule}" (${describeTarget(hEx)}, ${bEx.expires} -> ${hEx.expires})`);
       } else if (hEx.expires < bEx.expires) {
-        allChanges.push(`Exception expiry shortened for rule "${hEx.rule}" (target: "${hEx.target}", ${bEx.expires} -> ${hEx.expires})`);
+        allChanges.push(`Exception expiry shortened for rule "${hEx.rule}" (${describeTarget(hEx)}, ${bEx.expires} -> ${hEx.expires})`);
       }
     }
   }
 
   for (const bEx of baseExceptions) {
-    const hEx = headExceptions.find(h => h.rule === bEx.rule && h.target === bEx.target);
+    const hEx = headExceptions.some(h => sameExceptionTarget(h, bEx) && h.fileGlob === bEx.fileGlob);
     if (!hEx) {
-      allChanges.push(`Exception removed for rule "${bEx.rule}" (target: "${bEx.target}")`);
+      allChanges.push(`Exception removed for rule "${bEx.rule}" (${describeTarget(bEx)})`);
     }
   }
 

@@ -193,11 +193,11 @@ export const K8S_RULES = [
   },
   {
     id: "no-k8s-host-network-or-pid",
-    on: ["k8s.host_network_enabled", "k8s.host_pid_enabled"],
+    on: ["k8s.host_network_enabled", "k8s.host_pid_enabled", "k8s.host_ipc_enabled"],
     level: "soft",
     adjustable: true,
     owners: [],
-    message: "Host network and host PID should not be used in Kubernetes workloads.",
+    message: "Host network, host PID, and host IPC should be disabled in Kubernetes workloads.",
     docs: "https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#kubernetes"
   },
   {

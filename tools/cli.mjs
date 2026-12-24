@@ -1236,7 +1236,11 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
   if (fs.existsSync(excFile)) {
     try {
       const { exceptions } = loadExceptionsFile(excFile, opts);
-      applyExceptions(findings, exceptions);
+      const excWarnings = [];
+      applyExceptions(findings, exceptions, excWarnings);
+      for (const w of excWarnings) {
+        console.error(w);
+      }
     } catch (err) {
       die(err.message, err.exitCode || 3);
     }

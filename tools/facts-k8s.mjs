@@ -14,6 +14,20 @@ const WORKLOAD_KINDS = new Set([
   "ReplicationController"
 ]);
 
+function findPodSpec(spec) {
+  return [spec?.template?.spec, spec?.jobTemplate?.spec?.template?.spec, spec?.jobTargetRef?.template?.spec, spec]
+    .find(candidate => Array.isArray(candidate?.containers) && candidate.containers.length > 0 &&
+      candidate.containers.every(container => container && !Array.isArray(container) &&
+        typeof container === "object" && typeof container.name === "string" && typeof container.image === "string"));
+}
+
+function readRunAsUser(value, inferred) {
+  if (value == null) return null;
+  if (inferred && typeof value !== "number" && !(typeof value === "string" && /^\d+$/.test(value))) return null;
+  const id = Number(value);
+  return Number.isNaN(id) ? null : id;
+}
+
 export function isK8sManifest(filePath = "", content = "", obj = null) {
   if (obj && typeof obj === "object" && typeof obj.apiVersion === "string" && typeof obj.kind === "string") {
     return true;
@@ -53,6 +67,17 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
   }
 
   let docObjects = [];
+  const lineOffsets = [0];
+  function getLine(offset) {
+    if (offset == null || offset < 0) return 1;
+    let low = 0, high = lineOffsets.length - 1;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      if (lineOffsets[mid] <= offset) low = mid + 1;
+      else high = mid - 1;
+    }
+    return high + 1;
+  }
 
   if (typeof content === "object" && content !== null) {
     if (Array.isArray(content)) {
@@ -61,21 +86,9 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
       docObjects = [{ doc: content, line: 1 }];
     }
   } else if (typeof content === "string") {
-    const lineOffsets = [0];
     for (let i = 0; i < content.length; i++) {
       if (content.charCodeAt(i) === 10) lineOffsets.push(i + 1);
     }
-    function getLine(offset) {
-      if (offset == null || offset < 0) return 1;
-      let low = 0, high = lineOffsets.length - 1;
-      while (low <= high) {
-        const mid = (low + high) >> 1;
-        if (lineOffsets[mid] <= offset) low = mid + 1;
-        else high = mid - 1;
-      }
-      return high + 1;
-    }
-
     try {
       const parsedDocs = YAML.parseAllDocuments(content, { logLevel: "error", merge: true });
       for (const parsedDoc of parsedDocs) {
@@ -112,7 +125,7 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
         }
         if (!json || typeof json !== "object" || Array.isArray(json)) continue;
         const line = parsedDoc.range ? getLine(parsedDoc.range[0]) : 1;
-        docObjects.push({ doc: json, line });
+        docObjects.push({ doc: json, line, node: parsedDoc.contents });
       }
     } catch (err) {
       const errEntry = {
@@ -128,19 +141,28 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
     }
   }
 
-  // kind: List wraps other objects; each item is its own document (and may itself be a List).
-  const expandList = (list) => {
-    for (const { doc: docObj, line: docLine } of list) {
-      if (docObj && typeof docObj === "object" && !Array.isArray(docObj) &&
-          String(docObj.kind).trim() === "List" && Array.isArray(docObj.items)) {
-        expandList(docObj.items.map(item => ({ doc: item, line: docLine })));
-      } else {
-        flatDocs.push({ doc: docObj, line: docLine });
-      }
-    }
-  };
+  // Lists wrap Kubernetes objects, which can themselves be Lists.
   const flatDocs = [];
-  expandList(docObjects);
+  const activeLists = new Set();
+  function expandList(doc, line, node) {
+    if (typeof doc?.kind !== "string" || !doc.kind.trim().endsWith("List") || !Array.isArray(doc.items)) {
+      flatDocs.push({ doc, line });
+      return;
+    }
+    if (activeLists.has(doc)) return;
+    activeLists.add(doc);
+    const items = YAML.isMap(node) ? node.get("items") : null;
+    const itemNodes = YAML.isSeq(items) ? items.items : [];
+    for (const [i, item] of doc.items.entries()) {
+      if (!item || typeof item !== "object" || Array.isArray(item) ||
+          typeof item.apiVersion !== "string" || typeof item.kind !== "string") continue;
+      const itemNode = itemNodes[i];
+      const offset = itemNode?.range?.[0];
+      expandList(item, offset == null ? line : getLine(offset), itemNode);
+    }
+    activeLists.delete(doc);
+  }
+  for (const { doc, line, node } of docObjects) expandList(doc, line, node);
 
   for (const { doc: docObj, line: docLine } of flatDocs) {
     if (!docObj || typeof docObj !== "object" || Array.isArray(docObj)) continue;
@@ -155,7 +177,10 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
     const namespace = String(metadata.namespace || "default").trim() || "default";
 
     // 1. Workloads
-    if (WORKLOAD_KINDS.has(kind)) {
+    const knownWorkload = WORKLOAD_KINDS.has(kind);
+    const coreService = kind === "Service" && docObj.apiVersion === "v1";
+    const inferredPodSpec = knownWorkload || coreService ? null : findPodSpec(docObj.spec);
+    if (knownWorkload || inferredPodSpec) {
       const workloadSource = { file: filePath, line: docLine };
       const workloadId = `${kind}/${namespace}/${nameToUse}`;
 
@@ -165,38 +190,35 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
         name: nameToUse,
         source: workloadSource,
         attrs: {
+          ...(inferredPodSpec ? { explicitSecurityOnly: true } : {}),
           kind,
           name: nameToUse,
           namespace
         }
       });
 
-      // Locate podSpec
-      let podSpec = null;
-      if (kind === "Pod") {
-        podSpec = docObj.spec;
-      } else if (kind === "ReplicationController") {
-        podSpec = docObj.spec?.template?.spec;
-      } else if (kind === "CronJob") {
-        podSpec = docObj.spec?.jobTemplate?.spec?.template?.spec || docObj.spec?.template?.spec;
-      } else {
-        // Deployment, StatefulSet, DaemonSet, ReplicaSet, Job
-        podSpec = docObj.spec?.template?.spec;
+      let podSpec = inferredPodSpec;
+      if (knownWorkload) {
+        if (kind === "Pod") {
+          podSpec = docObj.spec;
+        } else if (kind === "CronJob") {
+          podSpec = docObj.spec?.jobTemplate?.spec?.template?.spec || docObj.spec?.template?.spec;
+        } else {
+          podSpec = docObj.spec?.template?.spec;
+        }
       }
 
       if (podSpec && typeof podSpec === "object") {
         const podHostNetwork = Boolean(podSpec.hostNetwork === true || podSpec.hostNetwork === "true");
         const podHostPID = Boolean(podSpec.hostPID === true || podSpec.hostPID === "true");
+        const podHostIPC = Boolean(podSpec.hostIPC === true || podSpec.hostIPC === "true");
 
         let podRunAsNonRoot = null;
         if (podSpec.securityContext?.runAsNonRoot != null) {
           podRunAsNonRoot = Boolean(podSpec.securityContext.runAsNonRoot === true || podSpec.securityContext.runAsNonRoot === "true");
         }
 
-        let podRunAsUser = null;
-        if (podSpec.securityContext?.runAsUser != null && !isNaN(Number(podSpec.securityContext.runAsUser))) {
-          podRunAsUser = Number(podSpec.securityContext.runAsUser);
-        }
+        const podRunAsUser = readRunAsUser(podSpec.securityContext?.runAsUser, inferredPodSpec);
 
         // HostPath volumes in pod
         const hostPathMap = new Map();
@@ -224,7 +246,8 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
           const image = typeof c.image === "string" ? c.image.trim() : "";
           const registry = extractImageRegistry(image);
 
-          const privileged = isTruthyFlag(c.securityContext?.privileged);
+          const privilegedFlag = c.securityContext?.privileged;
+          const privileged = inferredPodSpec ? privilegedFlag === true || privilegedFlag === "true" : isTruthyFlag(privilegedFlag);
           const allowPrivilegeEscalation = Boolean(c.securityContext?.allowPrivilegeEscalation === true || c.securityContext?.allowPrivilegeEscalation === "true");
 
           let runAsNonRoot = false;
@@ -235,12 +258,7 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
             runAsNonRoot = podRunAsNonRoot;
           }
 
-          let runAsUser = null;
-          if (c.securityContext?.runAsUser != null && !isNaN(Number(c.securityContext.runAsUser))) {
-            runAsUser = Number(c.securityContext.runAsUser);
-          } else if (podRunAsUser !== null) {
-            runAsUser = podRunAsUser;
-          }
+          const runAsUser = readRunAsUser(c.securityContext?.runAsUser, inferredPodSpec) ?? podRunAsUser;
 
           const capAdd = [];
           const rawCaps = c.securityContext?.capabilities?.add || c.securityContext?.capabilities?.Add;
@@ -254,7 +272,7 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
           }
 
           const hostPathMounts = [];
-          if (Array.isArray(c.volumeMounts)) {
+          if (Array.isArray(c.volumeMounts) && (!inferredPodSpec || hasExplicitHostPathMount)) {
             for (const vm of c.volumeMounts) {
               if (vm && vm.name && hostPathMap.has(vm.name)) {
                 const hp = hostPathMap.get(vm.name);
@@ -292,6 +310,7 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
             name: cName,
             source: workloadSource,
             attrs: {
+              ...(inferredPodSpec ? { explicitSecurityOnly: true } : {}),
               workload: nameToUse,
               name: cName,
               image,
@@ -304,6 +323,7 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
               capAdd,
               hostNetwork: podHostNetwork,
               hostPID: podHostPID,
+              hostIPC: podHostIPC,
               hostPathMounts,
               hasCpuLimit,
               hasMemoryLimit,
@@ -388,6 +408,6 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
       continue;
     }
 
-    // Unknown kinds are ignored
+    // Other resources without a matching pod spec are ignored.
   }
 }

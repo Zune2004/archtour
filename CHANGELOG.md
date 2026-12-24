@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Report edits to non-template files or files over the size cap already skipped in base as advisory `file-not-checked`, subject to the base policy. Edits to files skipped as Helm templates still block by default.
 
 ### Fixed: dangerous changes that passed
+- Kubernetes files are recognised by their content. A `services:` line in a text, a file name such as `swagger-ui.yaml` or
+  `composer-worker.yaml`, or `{{ ... }}` inside ConfigMap or Secret data no longer hides a manifest from the check.
+- Kubernetes: pod specs in other kinds (Argo `Rollout`, Knative `Service`, operator resources) are checked for settings that
+  are switched on, such as privileged mode or hostPath. `hostIPC` is reported by `no-k8s-host-network-or-pid`. Typed lists such
+  as `ServiceList` are read.
+- SQL: when each migration has its own numbered folder, all folders are replayed, so changes to older tables are found.
 - Resources with the same name in several files (for example `Deployment/web` in `dev/` and `prod/`, or a Compose service
   in two files) are now compared file by file. Before, `--changed-from` compared only the last file, so a hard finding in
   another file could be missed. State mode and baselines can show new findings for such files.
@@ -27,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Kubernetes: dropping a non-root `runAsUser` is reported as `no-k8s-run-as-root`.
 
 ### Fixed: harmless changes that were blocked
+- CI pipelines and framework configuration files with a `services:` or `swagger:` key are no longer read as Compose or OpenAPI.
+- SQL: `down.sql` next to `up.sql` is a rollback file and is not judged.
 - GraphQL: schemas with undeclared directives or scalars (Apollo Federation `@key`, `@link`, `@auth`, `DateTime`) or a bare
   `extend type Query` are now checked instead of failing to parse on every edit. Several schemas moved together are paired
   by content.
@@ -36,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Kubernetes: a container without mounts is not reported for a hostPath volume that another container of the pod mounts.
 
 ### Changed
+- Exceptions accept an optional `file:` glob, so an exception for `dev/**` does not cover the same resource name in `prod/`.
+  An exception without `file:` that covers several files prints a warning. Removing `file:` counts as loosening the policy.
 - GraphQL findings name the file of the schema that changed when several services declare the same type.
 - The message for a new Ingress without TLS says that it has no TLS instead of "removed". Level and rule are unchanged.
 

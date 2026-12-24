@@ -1,3 +1,4 @@
+import { getMigrationDirs } from "./settings.mjs";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs";
@@ -145,19 +146,6 @@ export async function getChangedFiles(repoDir, mergeBase, opts = {}) {
   return unique;
 }
 
-// Prisma keeps each migration in its own folder: prisma/migrations/<timestamp>_<name>/migration.sql. A changed
-// migration.sql must be replayed with every sibling migration under the `migrations` folder, not only its own folder,
-// or the base schema looks empty and index/type findings disappear on the PR path.
-function prismaMigrationsRootFor(relPath) {
-  const parts = String(relPath || "").replace(/\\/g, "/").split("/");
-  if (parts.length < 3) return null;
-  if (parts[parts.length - 1] !== "migration.sql") return null;
-  const folder = parts[parts.length - 2];
-  const parent = parts[parts.length - 3];
-  if (!folder || parent !== "migrations") return null;
-  return parts.slice(0, -2).join("/");
-}
-
 // Repo-relative file paths under `dir` at `ref` (recursive). Empty list when the directory is missing at that ref.
 async function listFilesAtRef(repoDir, ref, dir) {
   try {
@@ -181,35 +169,6 @@ async function pathExistsAtRef(repoDir, ref, relPath) {
   }
 }
 
-// A real Prisma migrations folder holds migration_lock.toml or at least one <timestamp>_<name>/migration.sql.
-async function hasPrismaMigrationsEvidence(repoDir, mergeBase, root, headRef = null) {
-  if (headRef) {
-    if (await pathExistsAtRef(repoDir, headRef, `${root}/migration_lock.toml`)) return true;
-    const headFiles = await listFilesAtRef(repoDir, headRef, root);
-    if (headFiles.some(f => f.endsWith("/migration.sql"))) return true;
-  } else {
-    const headRoot = path.join(repoDir, ...root.split("/"));
-    try {
-      if (fs.existsSync(path.join(headRoot, "migration_lock.toml"))) return true;
-      if (fs.existsSync(headRoot)) {
-        for (const entry of fs.readdirSync(headRoot, { withFileTypes: true })) {
-          if (entry.isDirectory() && fs.existsSync(path.join(headRoot, entry.name, "migration.sql"))) return true;
-        }
-      }
-    } catch {}
-  }
-  try {
-    const { stdout } = await execFileAsync("git", ["ls-tree", "-r", "--name-only", "-z", mergeBase, "--", root], {
-      cwd: repoDir,
-      encoding: "utf8"
-    });
-    const files = stdout.split("\0").filter(Boolean).map(f => f.replace(/\\/g, "/"));
-    if (files.includes(`${root}/migration_lock.toml`)) return true;
-    if (files.some(f => f.endsWith("/migration.sql"))) return true;
-  } catch {}
-  return false;
-}
-
 /**
  * Expands candidates for formats requiring directory-level cumulative replay (SQL migrations)
  * or directory-level SDL schema composition (GraphQL).
@@ -220,15 +179,12 @@ export async function expandDirectoryCandidates(repoDir, mergeBase, candidatePat
   const sqlDirs = new Set();
   const graphqlDirs = new Set();
   const prismaDirs = new Set();
-  const prismaMigrationRoots = new Set();
 
   for (const p of candidatePaths) {
     const filename = p.split("/").pop();
     if (isSqlMigrationCandidate(p, path.join(repoDir, p), filename)) {
       const dir = p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : ".";
       sqlDirs.add(dir);
-      const prismaRoot = prismaMigrationsRootFor(p);
-      if (prismaRoot) prismaMigrationRoots.add(prismaRoot);
     }
     if (opts.renames && opts.renames.has(p)) {
       const oldP = opts.renames.get(p);
@@ -236,8 +192,6 @@ export async function expandDirectoryCandidates(repoDir, mergeBase, candidatePat
       if (isSqlMigrationCandidate(oldP, path.join(repoDir, oldP), oldFilename)) {
         const oldDir = oldP.includes("/") ? oldP.slice(0, oldP.lastIndexOf("/")) : ".";
         sqlDirs.add(oldDir);
-        const oldPrismaRoot = prismaMigrationsRootFor(oldP);
-        if (oldPrismaRoot) prismaMigrationRoots.add(oldPrismaRoot);
       }
     }
     if (isGraphQLFile(p)) {
@@ -294,44 +248,49 @@ export async function expandDirectoryCandidates(repoDir, mergeBase, candidatePat
     }
   }
 
-  // 1b. Prisma per-folder migrations: every <folder>/migration.sql under the migrations root, in folder-name order
-  // (the final sort is numeric, so timestamp folder names replay in order).
-  for (const root of prismaMigrationRoots) {
-    if (!(await hasPrismaMigrationsEvidence(repoDir, mergeBase, root, opts.headRef || null))) continue;
-
-    // Base: git ls-tree over the migrations root
-    try {
-      const { stdout } = await execFileAsync("git", ["ls-tree", "-r", "--name-only", "-z", mergeBase, "--", root], {
-        cwd: repoDir,
-        encoding: "utf8"
-      });
-      const depth = root.split("/").length + 2;
-      for (const f of stdout.split("\0").filter(Boolean)) {
-        const norm = f.replace(/\\/g, "/");
-        const parts = norm.split("/");
-        if (parts.length !== depth || parts[parts.length - 1] !== "migration.sql") continue;
-        if (isCandidateSource(norm, opts)) resultPaths.add(norm);
+  // Numbered migration folders share a schema. Named dialects generally do not. Prisma's <name>/migration.sql layout is
+  // unambiguous, so there the folder names may be anything.
+  const roots = new Set();
+  const prismaRoots = new Set();
+  for (const p of [...candidatePaths, ...candidatePaths.map(c => opts.renames?.get(c)).filter(Boolean)]) {
+    const root = /^((?:.*\/)?migrations)\/[^/]+\/migration\.sql$/.exec(p)?.[1];
+    if (root) { prismaRoots.add(root); roots.add(root); }
+  }
+  for (const dir of sqlDirs) {
+    const slash = dir.lastIndexOf("/");
+    if (slash < 0 || !/^\d/.test(dir.slice(slash + 1))) continue;
+    const root = dir.slice(0, slash);
+    if (/(^|\/)migrations?$/i.test(root) || getMigrationDirs().includes(root)) roots.add(root);
+  }
+  for (const root of roots) {
+    const folders = new Set();
+    const files = new Set();
+    function collect(rel) {
+      const parts = rel.slice(root.length + 1).split("/");
+      if (parts.length < 2) return;
+      folders.add(parts[0]);
+      if (parts.length === 2 && isSqlMigrationCandidate(rel, rel, parts[1]) && isCandidateSource(rel, opts)) {
+        files.add(rel);
       }
-    } catch {}
-
-    // Head: git at headRef, or disk for the working tree
-    const diskRoot = path.join(repoDir, ...root.split("/"));
+    }
+    for (const rel of await listFilesAtRef(repoDir, mergeBase, root)) collect(rel);
     if (opts.headRef) {
-      const depth = root.split("/").length + 2;
-      for (const relP of await listFilesAtRef(repoDir, opts.headRef, root)) {
-        const parts = relP.split("/");
-        if (parts.length !== depth || parts[parts.length - 1] !== "migration.sql") continue;
-        if (isCandidateSource(relP, opts)) resultPaths.add(relP);
-      }
-    } else if (fs.existsSync(diskRoot)) {
-      try {
-        for (const entry of fs.readdirSync(diskRoot, { withFileTypes: true })) {
-          if (!entry.isDirectory()) continue;
-          const fullP = path.join(diskRoot, entry.name, "migration.sql");
-          const relP = `${root}/${entry.name}/migration.sql`;
-          if (fs.existsSync(fullP) && isCandidateSource(relP, opts)) resultPaths.add(relP);
+      for (const rel of await listFilesAtRef(repoDir, opts.headRef, root)) collect(rel);
+    } else {
+      const diskRoot = path.join(repoDir, root);
+      if (fs.existsSync(diskRoot) && fs.statSync(diskRoot).isDirectory()) {
+        for (const folder of fs.readdirSync(diskRoot, { withFileTypes: true })) {
+          if (!folder.isDirectory()) continue;
+          folders.add(folder.name);
+          for (const file of fs.readdirSync(path.join(diskRoot, folder.name), { withFileTypes: true })) {
+            if (file.isFile()) collect(`${root}/${folder.name}/${file.name}`);
+          }
         }
-      } catch {}
+      }
+    }
+    const numbered = [...folders].filter(name => /^\d/.test(name)).length * 2 >= folders.size;
+    for (const file of files) {
+      if (numbered || (prismaRoots.has(root) && file.endsWith("/migration.sql"))) resultPaths.add(file);
     }
   }
 
@@ -434,6 +393,7 @@ export async function extractFactsWithCache(files, cache = null, opts = {}) {
   const parseErrors = [];
   const skipped = [];
   const graphqlSchemas = [];
+  let pairedRollbacks = null;
 
   const standaloneFiles = [];
   const sqlFiles = [];
@@ -486,6 +446,7 @@ export async function extractFactsWithCache(files, cache = null, opts = {}) {
   if (sqlFiles.length > 0) {
     sqlFiles.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: "base" }));
     const sqlRes = extractFacts(sqlFiles, opts);
+    pairedRollbacks = sqlRes._pairedRollbacks;
     entities.push(...(sqlRes.entities || []));
     relations.push(...(sqlRes.relations || []));
     sources.push(...(sqlRes.sources || []));
@@ -514,7 +475,8 @@ export async function extractFactsWithCache(files, cache = null, opts = {}) {
     errors,
     parseErrors,
     skipped,
-    _graphqlSchemas: graphqlSchemas
+    _graphqlSchemas: graphqlSchemas,
+    _pairedRollbacks: pairedRollbacks
   };
 }
 

@@ -25,7 +25,7 @@ import { parseK8sFacts, isK8sManifest } from "./facts-k8s.mjs";
 import { isGraphQLFile, parseGraphQLFacts } from "./facts-graphql.mjs";
 import { isProtoFile, parseProtoFacts } from "./facts-proto.mjs";
 import { isTerraformPlanJson, parseTerraformPlanFacts } from "./facts-terraform.mjs";
-import { isHelmTemplate, hasChartAncestor } from "./scan.mjs";
+import { classifyYaml, isHelmTemplate, hasChartAncestor } from "./scan.mjs";
 
 export { extractImageRegistry };
 
@@ -775,6 +775,13 @@ export function extractFacts(files = [], opts = {}) {
   const graphqlFilesByDir = new Map();
 
   const fileList = Array.isArray(files) ? files : [];
+  // Resolve rollback siblings independently for each snapshot, regardless of replay order.
+  const upDirs = new Set();
+  const pairedRollbacks = new Map(); // path -> content
+  for (const file of fileList) {
+    const rel = file?.path?.replace(/\\/g, "/");
+    if (/(^|\/)up\.sql$/i.test(rel)) upDirs.add(rel.slice(0, -"up.sql".length));
+  }
 
   for (const f of fileList) {
     if (!f || typeof f !== "object") continue;
@@ -819,13 +826,13 @@ export function extractFacts(files = [], opts = {}) {
       continue;
     }
 
-    const isPrisma = /\.prisma$/i.test(filename) || (typeof content === "string" && /model\s+[A-Za-z0-9_-]+\s*\{/i.test(content) && !/version\s*:/i.test(content));
-    const isCompose = /^(?:docker-compose.*|compose.*)\.ya?ml$/i.test(filename) ||
-      (typeof content === "string" && /\.ya?ml$/i.test(filename) && /^\s*services\s*:/m.test(content)) ||
-      (obj && typeof obj.services === "object");
-    const isOpenApiYaml = typeof content === "string" && /\.ya?ml$/i.test(filename) && !isCompose &&
-      (/^(?:openapi.*|swagger.*)\.ya?ml$/i.test(filename) || /^\s*(?:openapi|swagger)\s*:/m.test(content));
-    const isOpenApiJson = (/\.json$/i.test(filename) || filePath.includes("openapi") || filePath.includes("swagger")) &&
+    const isYaml = /\.ya?ml$/i.test(filename);
+    const yamlKind = isYaml ? classifyYaml(filePath, content, obj) : null;
+    const isK8s = isYaml ? yamlKind === "Kubernetes" : isK8sManifest(filePath, content, obj);
+    const isPrisma = !yamlKind && (/\.prisma$/i.test(filename) || (/model\s+[A-Za-z0-9_-]+\s*\{/i.test(content) && !/version\s*:/i.test(content)));
+    const isCompose = yamlKind === "Services" || (!isYaml && obj && typeof obj.services === "object");
+    const isOpenApiYaml = yamlKind === "API";
+    const isOpenApiJson = !isYaml && (/\.json$/i.test(filename) || filePath.includes("openapi") || filePath.includes("swagger")) &&
       ((typeof content === "string" && (/(?:openapi|swagger)/i.test(filename) || /"openapi"\s*:|"swagger"\s*:/i.test(content))) ||
        (obj && ("openapi" in obj || "swagger" in obj)));
     const isProto = isProtoFile(filePath) || (typeof content === "string" && /syntax\s*=\s*["']proto[23]["']/i.test(content));
@@ -854,7 +861,7 @@ export function extractFacts(files = [], opts = {}) {
       }
     } else if (isCompose) {
       try {
-        const ok = parseComposeFacts(filePath, content, getStableId, entities, relations, errors, parseErrors);
+        const ok = parseComposeFacts(filePath, obj ?? content, getStableId, entities, relations, errors, parseErrors);
         if (ok !== false) {
           sources.push({
             path: filePath,
@@ -875,7 +882,7 @@ export function extractFacts(files = [], opts = {}) {
         continue;
       }
       try {
-        const ok = parseOpenApiFacts(filePath, content, getStableId, entities, relations, errors, parseErrors);
+        const ok = parseOpenApiFacts(filePath, obj ?? content, getStableId, entities, relations, errors, parseErrors);
         if (ok !== false) {
           sources.push({
             path: filePath,
@@ -889,6 +896,10 @@ export function extractFacts(files = [], opts = {}) {
         parseErrors.push(errEntry);
       }
     } else if (isSqlMigrationCandidate(filePath, f.fullPath, filename)) {
+      if (/^down\.sql$/i.test(filename) && upDirs.has(filePath.replace(/\\/g, "/").slice(0, -"down.sql".length))) {
+        pairedRollbacks.set(filePath, content);
+        continue;
+      }
       try {
         parseSqlFacts(filePath, content, getStableId, entities, relations, sources, errors);
       } catch (err) {
@@ -896,9 +907,9 @@ export function extractFacts(files = [], opts = {}) {
         errors.push(errEntry);
         parseErrors.push(errEntry);
       }
-    } else if (isK8sManifest(filePath, content, obj)) {
+    } else if (isK8s) {
       try {
-        const ok = parseK8sFacts(filePath, content, getStableId, entities, relations, errors, skipped, parseErrors, f.fullPath, opts.rootDir || null, opts.addedCharts || null, f.rendered === true, f.helmSkipReason || null);
+        const ok = parseK8sFacts(filePath, obj ?? content, getStableId, entities, relations, errors, skipped, parseErrors, f.fullPath, opts.rootDir || null, opts.addedCharts || null, f.rendered === true, f.helmSkipReason || null);
         if (ok && ok.skipped) {
           continue;
         }
@@ -987,7 +998,8 @@ export function extractFacts(files = [], opts = {}) {
     parseErrors,
     // A skipped file's fingerprint lets `check` report it only when it is new or changed, not on every PR
     skipped: skipped.map((s) => s.fingerprint ? s : { ...s, fingerprint: contentFingerprints.get(s.path) || null }),
-    _graphqlSchemas: graphqlSchemas
+    _graphqlSchemas: graphqlSchemas,
+    _pairedRollbacks: pairedRollbacks
   };
 
   if (opts.truncated || files?.truncated) {

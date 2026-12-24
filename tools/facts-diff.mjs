@@ -18,6 +18,7 @@ export const RISK_ATTRIBUTE_EVENTS = [
   "k8s.run_as_root",
   "k8s.host_network_enabled",
   "k8s.host_pid_enabled",
+  "k8s.host_ipc_enabled",
   "k8s.host_path_added",
   "k8s.capability_added",
   "k8s.limits_missing_new",
@@ -408,6 +409,18 @@ function diffEntityLayer(baseEntities, headEntities, {
               new: true,
               source,
               message: `New container '${headEnt.name}' in workload '${hAttrs.workload}' enabled host PID`
+            });
+          }
+          if (hAttrs.hostIPC) {
+            events.push({
+              type: "k8s.host_ipc_enabled",
+              entityId: id,
+              kind: "k8s.container",
+              before: null,
+              after: true,
+              new: true,
+              source,
+              message: `New container '${headEnt.name}' in workload '${hAttrs.workload}' enabled host IPC`
             });
           }
           const hMounts = Array.isArray(hAttrs.hostPathMounts) ? hAttrs.hostPathMounts : [];
@@ -913,6 +926,19 @@ function diffEntityLayer(baseEntities, headEntities, {
           after: true,
           source,
           message: `Container '${headEnt.name}' in workload '${hAttrs.workload}' enabled host PID`
+        });
+      }
+
+      // k8s.host_ipc_enabled
+      if (!bAttrs.hostIPC && hAttrs.hostIPC) {
+        events.push({
+          type: "k8s.host_ipc_enabled",
+          entityId: id,
+          kind: "k8s.container",
+          before: false,
+          after: true,
+          source,
+          message: `Container '${headEnt.name}' in workload '${hAttrs.workload}' enabled host IPC`
         });
       }
 

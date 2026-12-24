@@ -116,7 +116,7 @@ The built-in `archtour:recommended` pack provides day-one value across Docker Co
 | `sql-migrations-moved` | `sql.migrations_moved` | `soft` | `true` | Applied migration files were moved with identical content (folder move). |
 | `sql-no-migration-edited` | `sql.migration_edited` | `hard` | `false` | Previously applied migration was edited, deleted, or renamed in head (migration history rewrite). |
 | `no-k8s-privileged-containers` | `k8s.privileged_enabled` | `hard` | `false` | Privileged containers are not allowed in Kubernetes workloads. |
-| `no-k8s-host-network-or-pid` | `k8s.host_network_enabled`, `k8s.host_pid_enabled` | `soft` | `true` | Host network and host PID should not be used in Kubernetes workloads. |
+| `no-k8s-host-network-or-pid` | `k8s.host_network_enabled`, `k8s.host_pid_enabled`, `k8s.host_ipc_enabled` | `soft` | `true` | Disable `hostNetwork`, `hostPID`, and `hostIPC` in Kubernetes workloads. |
 | `no-k8s-host-path-mount` | `k8s.host_path_added` | `soft` | `true` | Mounting hostPath volumes in Kubernetes containers should be avoided. |
 | `no-k8s-run-as-root` | `k8s.run_as_root` | `soft` | `true` | Containers in Kubernetes should not run as root. |
 | `no-k8s-privilege-escalation` | `k8s.privilege_escalation_allowed` | `warn` | `true` | Allowing privilege escalation in Kubernetes containers should be avoided. |
@@ -271,16 +271,18 @@ Exceptions declare intentional, temporary exemptions from specific rules. They m
 ```yaml
 - rule: no-host-network
   target: "service:legacy-agent-*"
+  file: "dev/**"
   reason: "Required for raw packet sniffing during Q1 migration"
   owner: "@platform-team"
   expires: "2026-12-31"
 ```
 
 - **Required Fields**: `rule`, `target` (entity ID or glob), `reason`, `owner`, `expires` (`YYYY-MM-DD`).
+- **Optional File Scope**: `file` is a non-empty glob matched against repository-relative finding paths using `/` separators on every OS. All source files of a merged finding must match. A finding without a source file cannot use a file-scoped exception. An exception without `file` still matches by rule and target. If it covers two or more files in one check, stderr lists the files and suggests adding `file` without changing the exit code.
 - **Maximum Duration**: An exception cannot expire more than 365 days into the future.
 - **Expiry Enforcement**: An expired exception stops suppressing and immediately emits an `exception-expired` finding at `warn` level.
 - **Wildcard Restrictions**: An exception whose `rule` is `*` (or a glob matching more than one rule) or whose `target` is `*` is rejected (exit 3) unless it names exactly one rule and the rule is not `hard`. Hard rules (such as `no-privileged-containers`) can be excepted only per target (no `*` target).
-- **Invalid Entries**: Any missing required field, bad date, excessive duration, or disallowed wildcard results in a configuration error (exit `3`) reporting the offending line number.
+- **Invalid Entries**: Any missing required field, invalid `file`, bad date, excessive duration, or disallowed wildcard results in a configuration error (exit `3`) reporting the offending line number.
 
 ### 5.4 Gradual Rollout (`enforce_from`)
 
@@ -529,7 +531,7 @@ Archtour Guardrails inspects database migration files across PostgreSQL and MySQ
 - **History Rewrites**: `sql.migration_edited` (editing an existing migration file that was already applied in the base branch), preventing schema drift and divergent environments.
 
 #### Supported Statements & Candidates
-- **Migration Discovery**: Automatically detects `*.sql` files inside directories named `migrations/`, `migration/`, `db/migrate/`, `sql/migrations/`, `flyway/`, matching Flyway `V<n>__*.sql`, matching `prisma/migrations/*/migration.sql`, directly inside a `drizzle/` folder (Drizzle), or anywhere under `db/changelog/` (Liquibase formatted SQL). Other folders are added with `--migration-dir <path>` (repeatable or comma-separated, relative to the checked folder, case-sensitive; Action input `migration-dirs`). Down migrations (`*.down.sql`) are never judged. Migrations are ordered via natural path sorting (`V2` before `V10`).
+- **Migration Discovery**: Automatically detects `*.sql` files inside directories named `migrations/`, `migration/`, `db/migrate/`, `sql/migrations/`, `flyway/`, matching Flyway `V<n>__*.sql`, matching `prisma/migrations/*/migration.sql`, directly inside a `drizzle/` folder (Drizzle), or anywhere under `db/changelog/` (Liquibase formatted SQL). Other folders are added with `--migration-dir <path>` (repeatable or comma-separated, relative to the checked folder, case-sensitive; Action input `migration-dirs`). Down migrations (`*.down.sql`) are never judged. A bare `down.sql` is ignored only alongside `up.sql` in the same folder (names are case-insensitive). For changed files one folder below `migration/`, `migrations/`, or a configured migration directory, replay includes SQL from all immediate subfolders if the changed folder and at least half of the subfolders start with a digit. Migrations are ordered via natural path sorting (`V2` before `V10`).
 - **DDL Coverage**: `CREATE TABLE` (columns: name, type, NOT NULL, DEFAULT, PRIMARY KEY, UNIQUE), `DROP TABLE`, `ALTER TABLE ... ADD/DROP COLUMN`, `ALTER COLUMN ... TYPE / SET DATA TYPE / SET NOT NULL / DROP NOT NULL` (PostgreSQL), `MODIFY/CHANGE COLUMN` (MySQL), `RENAME TABLE/COLUMN`, `CREATE [UNIQUE] INDEX [CONCURRENTLY]`, `DROP INDEX`, and `ADD CONSTRAINT ... [NOT VALID]`.
 
 #### Limits & Boundaries
@@ -539,20 +541,23 @@ Archtour Guardrails inspects database migration files across PostgreSQL and MySQ
 <a id="kubernetes"></a>
 ### 8.2 Kubernetes Manifests
 
-Archtour Guardrails supports scanning multi-document Kubernetes YAML manifests (`---`), extracting workloads, containers, services, and ingresses, and evaluating security and operational guardrails offline.
+Archtour identifies Kubernetes YAML by a document's string-valued `apiVersion` and `kind`. A multi-document file is checked as Kubernetes if any document has both keys, including files with names commonly used for Compose or OpenAPI.
+Items with string-valued `apiVersion` and `kind` in `List` or typed lists such as `ServiceList` are checked as individual Kubernetes objects, including nested lists.
 
 #### Detected Facts & Entities
-- **`k8s.workload`**: Identifies workloads across kinds: `Deployment`, `StatefulSet`, `DaemonSet`, `ReplicaSet`, `Job`, `CronJob` (`jobTemplate`), and `Pod`. Attributes include `{ kind, name, namespace }` (default namespace `"default"`).
-- **`k8s.container`**: Identifies containers and init-containers within workloads. Attributes include `{ workload, name, image, registry, privileged, allowPrivilegeEscalation, runAsNonRoot, runAsUser, capAdd, hostNetwork, hostPID, hostPathMounts, hasCpuLimit, hasMemoryLimit, envNames }`. Secret data is never read, and environment variable values are never captured (only names).
+- **`k8s.workload`**: Identifies workloads across kinds: `Deployment`, `StatefulSet`, `DaemonSet`, `ReplicaSet`, `Job`, `CronJob` (`jobTemplate`), `Pod`, and `ReplicationController`. Attributes include `{ kind, name, namespace }` (default namespace `"default"`).
+- **`k8s.container`**: Identifies containers and init-containers within workloads. Attributes include `{ workload, name, image, registry, privileged, allowPrivilegeEscalation, runAsNonRoot, runAsUser, capAdd, hostNetwork, hostPID, hostIPC, hostPathMounts, hasCpuLimit, hasMemoryLimit, envNames }`. Findings and facts omit Secret data values and environment variable values.
 - **`k8s.service`**: Identifies Kubernetes services. Attributes include `{ name, namespace, type, ports }`.
 - **`k8s.ingress`**: Identifies Kubernetes ingresses. Attributes include `{ name, namespace, hosts, tls }`.
+
+Other kinds, such as Argo Rollout and Knative Service, are checked when `spec.template.spec`, `spec.jobTemplate.spec.template.spec`, `spec.jobTargetRef.template.spec`, or `spec` contains a list of containers with string names and images. Findings cover explicitly enabled privileged mode, host network, host PID, host IPC, hostPath volumes, capabilities outside the Kubernetes Pod Security Standards baseline, privilege escalation, and `runAsUser: 0`. Checks for missing settings such as resource limits and `runAsNonRoot` apply to the built-in workload kinds.
 
 #### Built-in Guardrail Rules
 
 | Rule ID | Event Type (`on`) | Default Level | Adjustable | Description |
 |---|---|---|---|---|
 | `no-k8s-privileged-containers` | `k8s.privileged_enabled` | `hard` | `false` | Privileged containers are not allowed in Kubernetes workloads. |
-| `no-k8s-host-network-or-pid` | `k8s.host_network_enabled`, `k8s.host_pid_enabled` | `soft` | `true` | Host network and host PID should not be used in Kubernetes workloads. |
+| `no-k8s-host-network-or-pid` | `k8s.host_network_enabled`, `k8s.host_pid_enabled`, `k8s.host_ipc_enabled` | `soft` | `true` | Disable `hostNetwork`, `hostPID`, and `hostIPC` in Kubernetes workloads. |
 | `no-k8s-host-path-mount` | `k8s.host_path_added` | `soft` | `true` | Mounting hostPath volumes in Kubernetes containers should be avoided. |
 | `no-k8s-run-as-root` | `k8s.run_as_root` | `soft` | `true` | Containers in Kubernetes should not run as root (`runAsNonRoot: false` or `runAsUser: 0`). |
 | `no-k8s-privilege-escalation` | `k8s.privilege_escalation_allowed` | `warn` | `true` | Allowing privilege escalation in Kubernetes containers should be avoided. |
@@ -565,11 +570,7 @@ Archtour Guardrails supports scanning multi-document Kubernetes YAML manifests (
 | `k8s-limits-missing-new` | `k8s.limits_missing_new` | `advisory` | `true` | New Kubernetes container defined without resource limits. |
 
 #### Helm Limitation & Pre-rendering
-A YAML file is treated as a Helm template only if:
-1. It is inside a chart's `templates/` directory (an ancestor directory within the scanned root contains `Chart.yaml`), OR
-2. It fails to parse as YAML and contains `{{`.
-
-Otherwise, YAML files containing `{{` in comments or string literals parse normally as static manifests.
+A YAML file with `{{` is treated as a Helm template when it is in a chart's `templates/` directory, contains a Go template action, or fails to parse as YAML. Outside chart templates, actions entirely inside quoted or block scalar values in a ConfigMap or Secret's `data` field are treated as literal data when the file parses as YAML.
 
 When a file is skipped as a Helm template, `check` emits a finding naming the file and the reason (soft
 `changed-file-not-checked` when the file is new or edited in the change, advisory `file-not-checked` otherwise; see 7.7):
@@ -745,11 +746,12 @@ In a comparison, an active `soft` finding exits 2 unless a `hard` finding takes 
 A renamed file inherits its base content only from a path the check reads. Renaming an unchecked file (for example
 `docker-compose.yml.dist`) to a checked name is treated as adding a new file, so everything in it is checked.
 
-**Not checked yet:** Kubernetes manifests written as JSON, and `kind: List` files. Convert them to YAML documents or render
-them before the check.
+**Not checked yet:** Kubernetes manifests written as JSON. Convert them to YAML documents before the check.
+
+**Custom resources:** Custom resource pod specs are discovered at the documented paths. Operators that generate pod specs elsewhere may require checking their rendered YAML.
 
 **A skip can turn a hard finding into a soft one.** If a file grows past the size limit, or an existing manifest gains a
-template token (`{{ ... }}`), the rules that would have fired on it (for example a privileged container) do not run; the
+Helm template action outside literal ConfigMap or Secret data, the rules that would have fired on it (for example a privileged container) do not run; the
 change shows up as a soft `file-not-checked` or `parse-error-head` finding instead, and soft findings can be overridden.
 Reviewers should read these findings as "this file was not checked", never as approval-ready: render templates or split the
 file, and let the check run on the real content before overriding.
