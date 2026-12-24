@@ -1029,7 +1029,13 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
   const skippedList = [];
   if (Array.isArray(headFacts?.skipped)) {
     for (const s of headFacts.skipped) {
-      if (s) skippedList.push({ file: s.path || s.file, reason: s.reason || s.message, helmChart: s.helmChart === true, folderSkip: s.folderSkip === true });
+      if (s && !s.noticeOnly) skippedList.push({
+        file: s.path || s.file,
+        reason: s.reason || s.message,
+        helmChart: s.helmChart === true,
+        folderSkip: s.folderSkip === true,
+        message: s.message || null
+      });
     }
   }
   if (Array.isArray(headFacts?.errors)) {
@@ -1096,7 +1102,7 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
       const findingLevel = noticeOnly && configuredLevel !== "off" ? "advisory" : configuredLevel;
       if (findingLevel !== "off") {
         const baseNote = alreadySkippedInBase ? " (already not checked in the base)" : "";
-        const message = `Candidate architecture file '${s.file}' was not checked${baseNote}: ${s.reason}`;
+        const message = s.message || `Candidate architecture file '${s.file}' was not checked${baseNote}: ${s.reason}`;
         findings.push({
           ruleId: reportRule ? reportRule.id : reportId,
           level: findingLevel,
@@ -1233,6 +1239,53 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
           source: { file, line: 1 }
         });
       }
+    }
+  }
+
+  // A changed-file notice is a fallback after skips, parse errors, and ordinary rule findings.
+  const notices = (headFacts?.skipped || []).filter(s => s?.noticeOnly);
+  const noticeRule = rules.find(r => r.id === "file-not-checked");
+  if (notices.length && noticeRule?.level !== "off") {
+    const covered = new Set([
+      ...skippedList.map(s => normPath(s.file)),
+      ...(headFacts?.parseErrors || []).map(e => normPath(e?.file || e?.path)),
+      ...findings.map(f => normPath(f.source?.file))
+    ]);
+    const limit = 20;
+    const remaining = notices.filter(s => {
+      const file = normPath(s.path || s.file);
+      if (!file || covered.has(file)) return false;
+      covered.add(file);
+      return true;
+    });
+    const extra = remaining.length - limit;
+    const listed = remaining.sort((a, b) => (a.path || a.file).localeCompare(b.path || b.file)).slice(0, limit);
+    if (extra > 0) {
+      const message = `${extra} more changed files were not checked; only the first ${limit} are listed`;
+      listed.push({ path: "(other changed files)", reason: message, message });
+    }
+    for (const s of listed) {
+      const file = s.path || s.file;
+      const source = { file, line: 1 };
+      const message = s.message || `Candidate architecture file '${file}' was not checked: ${s.reason}`;
+      findings.push({
+        ruleId: "file-not-checked",
+        level: "advisory",
+        event: {
+          type: "file.not_checked",
+          entityId: `file:${file}`,
+          kind: "file",
+          source,
+          after: s.reason,
+          reason: s.reason,
+          message
+        },
+        message,
+        detail: s.reason,
+        owners: noticeRule?.owners || [],
+        docs: noticeRule?.docs || "https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#file-not-checked",
+        source
+      });
     }
   }
 

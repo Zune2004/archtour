@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Report edits to non-template files or files over the size cap already skipped in base as advisory `file-not-checked`, subject to the base policy. Edits to files skipped as Helm templates still block by default.
 
 ### Fixed: dangerous changes that passed
+- Helm: when a chart changes, charts that use it through a local `file://` dependency are rendered too.
+- `--cache-dir`: two files with the same content no longer share facts that depend on the path (a dev and a production
+  Compose file).
 - Kubernetes files are recognised by their content. A `services:` line in a text, a file name such as `swagger-ui.yaml` or
   `composer-worker.yaml`, or `{{ ... }}` inside ConfigMap or Secret data no longer hides a manifest from the check.
 - Kubernetes: pod specs in other kinds (Argo `Rollout`, Knative `Service`, operator resources) are checked for settings that
@@ -44,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Kubernetes: a container without mounts is not reported for a hostPath volume that another container of the pod mounts.
 
 ### Changed
+- `--changed-from` lists, as advisory `file-not-checked`, changed files that cannot be read: migrations written in code, SQL with
+  a drop outside the known folders, and Helm values for a chart that is not in the repository. The exit code does not change.
 - Exceptions accept an optional `file:` glob, so an exception for `dev/**` does not cover the same resource name in `prod/`.
   An exception without `file:` that covers several files prints a warning. Removing `file:` counts as loosening the policy.
 - GraphQL findings name the file of the schema that changed when several services declare the same type.

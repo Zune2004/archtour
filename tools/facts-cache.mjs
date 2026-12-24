@@ -2,7 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { isDevComposeFile } from "./facts.mjs";
 
 const TOOLS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -24,82 +23,51 @@ export function computeBlobSha(content) {
   return crypto.createHash("sha1").update(`blob ${buf.length}\0`).update(buf).digest("hex");
 }
 
+function cacheKey(sha, targetPath) {
+  return crypto.createHash("sha1").update(`${sha}\0${targetPath.replace(/\\/g, "/")}`).digest("hex");
+}
+
+// Facts depend on both the blob and the path used to extract them.
 export class FactsCache {
   constructor(cacheDir) {
     this.cacheDir = cacheDir ? path.resolve(cacheDir) : null;
     this.memoryCache = new Map();
   }
 
-  get(sha, targetPath = null) {
-    if (!sha) return null;
-    let entry = this.memoryCache.get(sha);
+  get(sha, targetPath) {
+    if (!sha || !targetPath) return null;
+    const key = cacheKey(sha, targetPath);
+    if (this.memoryCache.has(key)) return this.memoryCache.get(key);
+    if (!this.cacheDir) return null;
 
-    if (!entry && this.cacheDir) {
-      const filePath = path.join(this.cacheDir, `${sha}.json`);
-      if (fs.existsSync(filePath)) {
-        try {
-          const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
-          if (raw && raw.version === CACHE_VERSION && raw.facts) {
-            entry = raw;
-            this.memoryCache.set(sha, entry);
-          }
-        } catch {
-          // Corrupted or invalid JSON -> treat as miss
-        }
+    try {
+      const entry = JSON.parse(fs.readFileSync(path.join(this.cacheDir, `${key}.json`), "utf8"));
+      if (entry.version === CACHE_VERSION && entry.key === key && Array.isArray(entry.facts?.entities) &&
+          Array.isArray(entry.facts.relations) && Array.isArray(entry.facts.sources)) {
+        this.memoryCache.set(key, entry.facts);
+        return entry.facts;
       }
+    } catch {
+      // Missing or damaged entries can be rebuilt.
     }
-
-    if (!entry) return null;
-    const facts = entry.facts;
-    if (!targetPath) return facts;
-
-    const normTarget = targetPath.replace(/\\/g, "/");
-    const cachedPath = facts.sources?.[0]?.path;
-    if (!cachedPath || cachedPath === normTarget) {
-      return facts;
-    }
-
-    const isDev = isDevComposeFile(normTarget);
-    return {
-      entities: (facts.entities || []).map(e => ({
-        ...e,
-        id: (e.kind === "service" && isDev) ? `service:${e.name}@${normTarget}` : e.id,
-        source: e.source ? { ...e.source, file: normTarget } : { file: normTarget }
-      })),
-      relations: (facts.relations || []).map(r => ({ ...r })),
-      sources: (facts.sources || []).map(s => ({ ...s, path: normTarget })),
-      errors: (facts.errors || []).map(err => ({ ...err, file: normTarget, path: normTarget })),
-      parseErrors: (facts.parseErrors || []).map(err => ({ ...err, file: normTarget, path: normTarget }))
-    };
+    return null;
   }
 
-  set(sha, facts) {
-    if (!sha || !facts) return;
-    const entry = {
-      version: CACHE_VERSION,
-      sha,
-      facts
-    };
-    this.memoryCache.set(sha, entry);
-
+  set(sha, facts, targetPath = facts?.sources?.[0]?.path) {
+    if (!sha || !facts || !targetPath) return;
+    const key = cacheKey(sha, targetPath);
+    this.memoryCache.set(key, facts);
     if (this.cacheDir) {
       try {
-        if (!fs.existsSync(this.cacheDir)) {
-          fs.mkdirSync(this.cacheDir, { recursive: true });
-        }
-        fs.writeFileSync(path.join(this.cacheDir, `${sha}.json`), JSON.stringify(entry));
+        fs.mkdirSync(this.cacheDir, { recursive: true });
+        fs.writeFileSync(path.join(this.cacheDir, `${key}.json`), JSON.stringify({ version: CACHE_VERSION, key, facts }));
       } catch {
-        // Silently ignore cache write errors (e.g. read-only disk)
+        // A cache write failure does not affect the scan.
       }
     }
   }
 
-  has(sha) {
-    if (!sha) return false;
-    if (this.memoryCache.has(sha)) return true;
-    if (this.cacheDir) {
-      return fs.existsSync(path.join(this.cacheDir, `${sha}.json`));
-    }
-    return false;
+  has(sha, targetPath) {
+    return this.get(sha, targetPath) != null;
   }
 }

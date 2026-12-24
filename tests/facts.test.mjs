@@ -782,8 +782,9 @@ test("FactsCache invalidates when Archtour version changes", () => {
     cache.set(sha, facts);
 
     // Verify cache file exists
-    const cacheFile = path.join(tmp, `${sha}.json`);
-    assert.ok(fs.existsSync(cacheFile));
+    const files = fs.readdirSync(tmp);
+    assert.equal(files.length, 1);
+    const cacheFile = path.join(tmp, files[0]);
 
     // Tamper with the version to simulate an older archtour version
     const cachedData = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
@@ -799,20 +800,16 @@ test("FactsCache invalidates when Archtour version changes", () => {
   }
 });
 
-// 17. FactsCache path remapping for dev compose services
-test("FactsCache remaps dev compose service ID when retrieved under different path", () => {
+// 17. Facts depend on the path (dev service ids, environment), so another path is a miss
+test("FactsCache does not serve facts of the same content at another path", () => {
   const cache = new FactsCache();
   const content = "services:\n  web:\n    image: node\n";
   const sha = computeBlobSha(content);
   const facts = extractFacts([{ path: "docker-compose.dev.yml", content }]);
   cache.set(sha, facts);
 
-  const remapped = cache.get(sha, "compose.local.yaml");
-  assert.ok(remapped);
-  assert.equal(remapped.sources[0].path, "compose.local.yaml");
-  const svc = remapped.entities.find(e => e.kind === "service");
-  assert.ok(svc);
-  assert.equal(svc.id, "service:web@compose.local.yaml");
+  assert.equal(cache.get(sha, "compose.local.yaml"), null);
+  assert.equal(cache.get(sha, "docker-compose.dev.yml"), facts);
 });
 
 // 18. Prisma @map field rename -> no removal finding, advisory rename

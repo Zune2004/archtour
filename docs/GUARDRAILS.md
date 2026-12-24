@@ -185,7 +185,7 @@ archtour baseline <dir> [-o .archtour/baseline.json] [--max-files <n>]
 For large repositories with tens of thousands of files:
 - **Changed Files Only (`--changed-from <git-ref> [<dir>]`)**: Runs inside a git repository, listing files changed between `<git-ref>` merge-base and `HEAD` (`git diff -M --name-status -z <mergebase> HEAD`, including untracked files when `--include-untracked` is passed). Git rename detection tracks file moves: for moved candidate files (such as Compose or Kubernetes manifests), base versions are read from their old paths and evaluated under their new paths, so unchanged moved files produce no events. Applied migrations deleted or renamed in head are still detected and raised as hard findings (`sql-no-migration-edited`). Migration content is compared with CRLF normalized to LF (ignoring trailing newline differences), so line ending conversions do not trigger history rewrite findings. The base version is retrieved with `git show <mergebase>:<path>` (missing = added) and the head version from disk (missing = removed). Outside a git repository, `--changed-from` exits 3 (no fallback).
 - **Cumulative Format Expansion**: When any SQL migration file in a migrations directory changes, all migration files in that directory are loaded on both base and head to replay cumulative schema state. Similarly, multi-file GraphQL SDL schemas in the same directory are unified.
-- **Facts Cache (`--cache-dir <dir>`)**: Stores extracted facts per file keyed by git blob SHA (`git rev-parse <ref>:<path>` / `git hash-object`). Cache hits skip parsing completely. Cache entries are versioned JSON and invalidated when the Archtour version changes.
+- **Facts Cache (`--cache-dir <dir>`)**: Stores extracted facts per file keyed by git blob SHA (`git rev-parse <ref>:<path>` / `git hash-object`) **and file path** (facts depend on the path: `environment`, dev compose ids). A cached entry is reused only for the same path, otherwise the file is parsed again; one blob file can hold entries for several paths. Cache hits skip parsing completely. Cache entries are versioned JSON and invalidated when the Archtour version changes; older entries without a path are ignored and re-parsed.
 - **Scope and policy**: `<dir>` limits the check to files under that folder, with paths relative to it (as a full scan of that
   folder). The base policy is `<dir>/.archtour/` at `<git-ref>`, plus the files its `extends` point to inside `<dir>`; an `extends`
   outside `<dir>` cannot be loaded in this mode and stops the check with a configuration error (exit 3), never with other rules.
@@ -746,7 +746,23 @@ In a comparison, an active `soft` finding exits 2 unless a `hard` finding takes 
 A renamed file inherits its base content only from a path the check reads. Renaming an unchecked file (for example
 `docker-compose.yml.dist`) to a checked name is treated as adding a new file, so everything in it is checked.
 
+**Changed files that cannot be checked get an advisory notice:** these never block by default (advisory
+`file-not-checked`, exit code unchanged with the recommended pack), one per file, capped at 20 per run with a summary
+line for the rest. An existing skip, parse error, or other finding takes precedence for that file.
+- Migrations written in code (`.rb`, `.ts`, `.js`, `.py`, `.java`, `.kt`, `.go`, `.xml`, `.php`, `.cs` inside a known
+  migrations folder, excluding index/test/spec/snapshot/lock files): `migration written in code is not read`.
+- A `.sql` file outside the known migration folders whose text contains `DROP TABLE`, `DROP COLUMN` or `TRUNCATE`:
+  the notice names `--migration-dir <path>` so its folder can be added.
+- `values*.y(a)ml` or `*-values.y(a)ml` outside any chart folder, and Flux `HelmRelease` or Argo CD `Application`
+  manifests whose inline Helm values changed. Argo CD notices cover `helm.values`, `helm.valuesObject`, and
+  `helm.parameters` in `spec.source` and each entry in `spec.sources`. The notice says `values for a chart that is not
+  in this repo are not rendered` and suggests rendering the chart in CI and scanning the output, or moving the chart
+  into the repo.
+
 **Not checked yet:** Kubernetes manifests written as JSON. Convert them to YAML documents before the check.
+
+Helm charts that depend on a changed chart through a local `file://` dependency are rendered too, including transitively;
+a `file://` path that leaves the repository is ignored.
 
 **Custom resources:** Custom resource pod specs are discovered at the documented paths. Operators that generate pod specs elsewhere may require checking their rendered YAML.
 

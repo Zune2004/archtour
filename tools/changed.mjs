@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { extractFacts } from "./facts.mjs";
 import { isCandidateSource, shouldSkipDir, DEFAULT_TEST_DIR_NAMES } from "./scan.mjs";
-import { isSqlMigrationCandidate } from "./facts-sql.mjs";
+import { isSqlMigrationCandidate, splitSqlStatements } from "./facts-sql.mjs";
 import { isGraphQLFile } from "./facts-graphql.mjs";
 import YAML from "yaml";
 import { computeBlobSha, FactsCache } from "./facts-cache.mjs";
@@ -382,7 +382,7 @@ export async function expandDirectoryCandidates(repoDir, mergeBase, candidatePat
 
 /**
  * Extracts facts for a set of candidate files with cache support.
- * Standalone files (Prisma, Compose, OpenAPI, K8s, Proto) are cached per blob SHA.
+ * Standalone files (Prisma, Compose, OpenAPI, K8s, Proto) are cached per blob SHA and path.
  * SQL migrations and GraphQL are parsed per directory.
  */
 export async function extractFactsWithCache(files, cache = null, opts = {}) {
@@ -429,7 +429,7 @@ export async function extractFactsWithCache(files, cache = null, opts = {}) {
     if (!facts) {
       facts = extractFacts([f], opts);
       if (cacheable) {
-        cache.set(f.sha, facts);
+        cache.set(f.sha, facts, f.path);
       }
     }
     entities.push(...(facts.entities || []));
@@ -647,41 +647,85 @@ export async function batchCatFileSafe(repoDir, queries) {
   });
 }
 
-// True when `dir` (repo-relative, "" = repo root) has a Chart.yaml/Chart.yml in the given file listing.
+const CHART_FILENAMES = ["Chart.yaml", "Chart.yml"];
+const isChartFile = file => CHART_FILENAMES.includes(path.posix.basename(file));
+const chartDirname = file => path.posix.dirname(file).replace(/^\.$/, "");
+const chartFilesInDir = dir => CHART_FILENAMES.map(name => dir ? `${dir}/${name}` : name);
+
 function chartFileInDir(listing, dir) {
-  const prefix = dir ? `${dir}/` : "";
-  return listing.has(`${prefix}Chart.yaml`) || listing.has(`${prefix}Chart.yml`);
+  return chartFilesInDir(dir).some(file => listing.has(file));
 }
 
-// The nearest chart folder above each changed path, at the merge base or at the head side.
-async function findTouchedCharts(rootDir, mergeBase, changedPaths, opts) {
-  const baseListing = new Set(await listFilesAtRef(rootDir, mergeBase));
-  const headListing = opts.headRef ? new Set(await listFilesAtRef(rootDir, opts.headRef)) : null;
-  const charts = new Map();
+function chartFileOnDisk(rootDir, dir) {
+  return chartFilesInDir(dir).some(file => fs.existsSync(path.join(rootDir, file)));
+}
 
-  for (const changed of changedPaths) {
-    const parts = String(changed).replace(/\\/g, "/").split("/");
-    parts.pop();
-    let dir = parts.join("/");
-    while (true) {
-      const atBase = chartFileInDir(baseListing, dir);
-      let atHead = false;
-      if (headListing) {
-        atHead = chartFileInDir(headListing, dir);
-      } else {
-        const abs = dir ? path.join(rootDir, ...dir.split("/")) : rootDir;
-        atHead = fs.existsSync(path.join(abs, "Chart.yaml")) || fs.existsSync(path.join(abs, "Chart.yml"));
-      }
-      if (atBase || atHead) {
-        charts.set(dir, { dir, atBase, atHead });
-        break;
-      }
-      if (!dir) break;
-      dir = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "";
+// Return the nearest chart above a path, including the root chart (""), or null.
+function chartAncestor(file, isChart) {
+  for (let dir = chartDirname(file); ; dir = chartDirname(dir)) {
+    if (isChart(dir)) return dir;
+    if (!dir) return null;
+  }
+}
+
+export async function findTouchedCharts(rootDir, mergeBase, changedPaths, headRef, chartTrees) {
+  if (!changedPaths.length) return [];
+  const baseListing = await chartTrees.base();
+  const atBase = dir => chartFileInDir(baseListing, dir);
+  const headListing = headRef ? await chartTrees.head() : null;
+  const atHead = dir => headListing
+    ? chartFileInDir(headListing, dir)
+    : chartFileOnDisk(rootDir, dir);
+  const touched = new Set();
+  for (const file of changedPaths) {
+    const dir = chartAncestor(file, candidate => atBase(candidate) || atHead(candidate));
+    if (dir !== null) touched.add(dir);
+  }
+  if (!touched.size) return [];
+
+  const baseCharts = [...baseListing].filter(isChartFile);
+  const headCharts = [...await chartTrees.head()].filter(isChartFile);
+  const queries = baseCharts.map(file => `${mergeBase}:${file}`);
+  if (headRef) queries.push(...headCharts.map(file => `${headRef}:${file}`));
+  const contents = await chartTrees.readBlobs(queries);
+
+  // A change in a local dependency also affects every chart that includes it.
+  const dependents = new Map();
+  function addDependencies(file, content) {
+    if (content == null) return;
+    let doc;
+    try {
+      doc = YAML.parse(content);
+    } catch {
+      return;
+    }
+    const dir = chartDirname(file);
+    for (const dep of Array.isArray(doc?.dependencies) ? doc.dependencies : []) {
+      if (typeof dep?.repository !== "string" || !dep.repository.startsWith("file://")) continue;
+      const target = safeRepoJoin(dir, dep.repository.slice("file://".length));
+      if (!target) continue;
+      if (!dependents.has(target)) dependents.set(target, new Set());
+      dependents.get(target).add(dir);
     }
   }
 
-  return Array.from(charts.values()).sort((a, b) => a.dir.localeCompare(b.dir));
+  for (const file of baseCharts) addDependencies(file, contents.get(`${mergeBase}:${file}`)?.content);
+  if (headRef) {
+    for (const file of headCharts) addDependencies(file, contents.get(`${headRef}:${file}`)?.content);
+  } else {
+    const dirs = new Set([...baseCharts.map(chartDirname), ...headCharts.map(chartDirname), ...touched]);
+    for (const dir of dirs) {
+      for (const file of chartFilesInDir(dir)) {
+        addDependencies(file, await readChartFileAtSide(rootDir, null, file));
+      }
+    }
+  }
+
+  // Set iteration also visits dependents added during the traversal, once each even in cycles.
+  for (const dir of touched) {
+    for (const dependent of dependents.get(dir) || []) touched.add(dependent);
+  }
+  return [...touched].sort((a, b) => a.localeCompare(b)).map(dir => ({ dir, atBase: atBase(dir), atHead: atHead(dir) }));
 }
 
 // Writes every file of the chart folder at `ref` into destDir. False when the chart has no files at that ref.
@@ -766,6 +810,87 @@ function markChartTemplatesSkipped(files, chartDirDisplay, reason) {
   for (const f of files) {
     if (String(f.path || "").startsWith(prefix)) f.helmSkipReason = reason;
   }
+}
+
+const CODE_MIGRATION_EXTENSIONS = new Set([".rb", ".ts", ".js", ".py", ".java", ".kt", ".go", ".xml", ".php", ".cs"]);
+const CODE_MIGRATION_EXCLUDE_TOKENS = new Set(["index", "test", "tests", "testing", "spec", "specs", "snapshot", "snapshots", "lock", "locks"]);
+
+// Same folder test as isSqlMigrationCandidate, applied to a synthetic .sql file in the same folder.
+function isInMigrationsFolder(relPath) {
+  const norm = String(relPath || "").replace(/\\/g, "/");
+  const dir = norm.includes("/") ? norm.slice(0, norm.lastIndexOf("/")) : "";
+  const probeName = "__archtour_migration_probe__.sql";
+  const probePath = dir ? `${dir}/${probeName}` : probeName;
+  return isSqlMigrationCandidate(probePath, "", probeName);
+}
+
+function isCodeMigrationCandidateName(filename) {
+  const lower = String(filename || "").toLowerCase();
+  const ext = path.extname(lower);
+  if (!CODE_MIGRATION_EXTENSIONS.has(ext)) return false;
+  const tokens = lower.split(/[._-]+/).filter(Boolean);
+  return !tokens.some(token => CODE_MIGRATION_EXCLUDE_TOKENS.has(token));
+}
+
+function sqlHasDangerousDdl(content) {
+  return splitSqlStatements(content).some(s => /\b(?:DROP\s+(?:TABLE|COLUMN)|TRUNCATE)\b/i.test(s.text));
+}
+
+function isValuesFileOutsideChartName(filename) {
+  return /^values.*\.ya?ml$/i.test(filename) || /-values\.ya?ml$/i.test(filename);
+}
+
+function canonicalJsonValue(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJsonValue).join(",")}]`;
+  if (value && typeof value === "object") {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJsonValue(value[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+const INLINE_HELM_MARKER = /\b(?:HelmRelease|Application)\b/;
+const HELM_VALUE_KEYS = ["values", "valuesObject", "parameters"];
+
+function inlineHelmValuesByDoc(content) {
+  if (!INLINE_HELM_MARKER.test(content || "")) return [];
+  let docs;
+  try {
+    docs = YAML.parseAllDocuments(content, { logLevel: "error", merge: true });
+  } catch {
+    return [];
+  }
+  const values = [];
+  for (const doc of docs) {
+    if (doc.errors.length) continue;
+    let resource;
+    try {
+      resource = doc.toJS();
+    } catch {
+      continue;
+    }
+    const { kind, metadata, spec } = resource || {};
+    let value;
+    if (kind === "HelmRelease" && Object.hasOwn(spec || {}, "values")) {
+      value = spec.values;
+    } else if (kind === "Application") {
+      const sources = Array.isArray(spec?.sources) ? spec.sources : [];
+      const helmValues = [spec?.source, ...sources].map(source => {
+        const helm = source?.helm || {};
+        return Object.fromEntries(HELM_VALUE_KEYS.filter(key => Object.hasOwn(helm, key)).map(key => [key, helm[key]]));
+      }).filter(helm => Object.keys(helm).length);
+      if (helmValues.length) value = helmValues;
+    }
+    if (value !== undefined) values.push(canonicalJsonValue([kind, metadata?.namespace || "", metadata?.name || "", value]));
+  }
+  return values.sort();
+}
+
+export function inlineHelmValuesChanged(baseContent, headContent) {
+  if (headContent == null) return false;
+  const base = inlineHelmValuesByDoc(baseContent);
+  const head = inlineHelmValuesByDoc(headContent);
+  return base.length !== head.length || head.some((value, i) => value !== base[i]);
 }
 
 // Reads a file from one side of the comparison: the ref's tree, or the working tree when there is no ref.
@@ -909,8 +1034,8 @@ async function prepareChartDependencies(tmpChartDir, { rootDir, ref, chartDir, u
   return remote;
 }
 
-async function renderHelmCharts({ rootDir, mergeBase, changedPaths, baseFiles, headFiles, opts, display, helmNotices }) {
-  const charts = await findTouchedCharts(rootDir, mergeBase, changedPaths, opts);
+async function renderHelmCharts({ rootDir, mergeBase, changedPaths, baseFiles, headFiles, opts, display, helmNotices, chartTrees }) {
+  const charts = await findTouchedCharts(rootDir, mergeBase, changedPaths, opts.headRef, chartTrees);
   if (charts.length === 0) return [];
   const outcomes = [];
 
@@ -1024,6 +1149,12 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
   // 1. List changed files under the scanned folder
   const allChanged = await getChangedFiles(rootDir, mergeBase, { ...opts, renames });
   const rawChanged = allChanged.filter(inScope);
+  let baseTree, headTree;
+  const chartTrees = {
+    base: () => baseTree ??= listFilesAtRef(rootDir, mergeBase).then(files => new Set(files)),
+    head: () => headTree ??= listFilesAtRef(rootDir, opts.headRef || "HEAD").then(files => new Set(files)),
+    readBlobs: queries => batchCatFile(rootDir, queries)
+  };
 
   // 2. Filter to candidate sources
   let candidateChanged = rawChanged.filter(p => isCandidateSource(display(p), opts));
@@ -1121,39 +1252,24 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
     }
   }
 
+  const rawYaml = new Map(headFiles.filter(f => /\.ya?ml$/i.test(f.path)).map(f => [f.path, f.error ? null : f.content]));
+
   // Render every touched Helm chart and replace its raw templates with the rendered manifests.
   const helmNotices = [];
   let chartOutcomes = null;
   if (opts.renderHelm === "on") {
-    chartOutcomes = await renderHelmCharts({ rootDir, mergeBase, changedPaths: allChanged, baseFiles, headFiles, opts, display, helmNotices });
+    chartOutcomes = await renderHelmCharts({ rootDir, mergeBase, changedPaths: allChanged, baseFiles, headFiles, opts, display, helmNotices, chartTrees });
   }
 
-  // Build addedCharts: Chart.yaml/Chart.yml files added by the change. Look at every changed file, not only the scanned
-  // folder: a Chart.yaml added above it (e.g. at the repo root) is still an ancestor of the files under it.
+  // Include chart files added above the scanned folder as well as those inside it.
   const addedCharts = new Set();
-  const chartQueries = [];
-  const chartQueryMeta = [];
-  for (const p of allChanged) {
-    const filename = path.basename(p);
-    if (filename === "Chart.yaml" || filename === "Chart.yml") {
-      const query = `${mergeBase}:${p}`;
-      chartQueries.push(query);
-      chartQueryMeta.push({ p, query });
+  const changedChartFiles = allChanged.filter(isChartFile);
+  if (changedChartFiles.length) {
+    const baseListing = await chartTrees.base();
+    for (const file of changedChartFiles) {
+      if (!baseListing.has(file)) addedCharts.add(path.resolve(rootDir, file));
     }
   }
-
-  if (chartQueries.length > 0) {
-    const chartResults = await batchCatFile(rootDir, chartQueries);
-    for (const meta of chartQueryMeta) {
-      const res = chartResults.get(meta.query);
-      if (!res || res.content == null) {
-        // Chart.yaml/Chart.yml does not exist in merge base, so it was added
-        const fullPath = path.resolve(rootDir, meta.p);
-        addedCharts.add(fullPath);
-      }
-    }
-  }
-
   const baseFacts = await extractFactsWithCache(baseFiles, cache, { rootDir, addedCharts });
   const headFacts = await extractFactsWithCache(headFiles, cache, { rootDir, addedCharts });
   if (helmNotices.length > 0) headFacts._helmDependencyNotices = helmNotices;
@@ -1164,7 +1280,7 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
   // as skipped so the check never passes silently when it did not look.
   const notRendered = [];
   if (opts.renderHelm === "off") {
-    const charts = await findTouchedCharts(rootDir, mergeBase, allChanged, opts);
+    const charts = await findTouchedCharts(rootDir, mergeBase, allChanged, opts.headRef, chartTrees);
     for (const chart of charts) {
       notRendered.push({ dir: chart.dir, chartDisplay: display(chart.dir), why: "helm not found or --render-helm off" });
     }
@@ -1290,6 +1406,53 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
         folderSkip: true
       });
     }
+  }
+
+  // Read only changed files that can produce a notice, reusing raw YAML already read for facts.
+  const unreadable = new Set([
+    ...headFacts.skipped.map(s => s.path),
+    ...headFacts.parseErrors.map(e => e.file || e.path)
+  ]);
+  for (const file of rawChanged) {
+    const shown = display(file);
+    if (unreadable.has(shown)) continue;
+    const filename = path.posix.basename(file);
+    const yaml = /\.ya?ml$/i.test(filename);
+    const values = yaml && isValuesFileOutsideChartName(filename);
+    const code = isCodeMigrationCandidateName(filename) && isInMigrationsFolder(shown);
+    const sql = /\.sql$/i.test(filename) && !isSqlMigrationCandidate(shown, path.resolve(rootDir, file), filename);
+    if (!yaml && !code && !sql) continue;
+
+    const existsInHead = () => opts.headRef
+      ? chartTrees.head().then(listing => listing.has(file))
+      : fs.existsSync(path.join(rootDir, file));
+    let reason;
+    if (code) {
+      if (!await existsInHead()) continue;
+      reason = "migration written in code is not read; only .sql migrations are checked, so move this change into a .sql migration or check it another way";
+    } else if (values && await existsInHead()) {
+      const [baseListing, headListing] = await Promise.all([chartTrees.base(), chartTrees.head()]);
+      if (chartAncestor(file, dir => chartFileInDir(baseListing, dir) || chartFileInDir(headListing, dir) ||
+          (!opts.headRef && chartFileOnDisk(rootDir, dir))) === null) {
+        reason = "values for a chart that is not in this repo are not rendered; render the chart in CI and scan the output, or move the chart into this repo";
+      }
+    }
+
+    if (!reason) {
+      const headContent = rawYaml.has(shown) ? rawYaml.get(shown) : await readChartFileAtSide(rootDir, opts.headRef, file);
+      if (headContent == null) continue;
+      if (sql && sqlHasDangerousDdl(headContent)) {
+        reason = "SQL file outside the known migration folders contains DROP TABLE, DROP COLUMN or TRUNCATE and is not checked; add its folder with --migration-dir <path> to have it checked";
+      } else if (yaml) {
+        const basePath = renames.get(file) || file;
+        const query = `${mergeBase}:${basePath}`;
+        const baseContent = batchResults.has(query) ? batchResults.get(query)?.content : await readChartFileAtSide(rootDir, mergeBase, basePath);
+        if (inlineHelmValuesChanged(baseContent, headContent)) {
+          reason = "inline Helm values changed: values for a chart that is not in this repo are not rendered; render the chart in CI and scan the output, or move the chart into this repo";
+        }
+      }
+    }
+    if (reason) headFacts.skipped.push({ path: shown, reason, noticeOnly: true });
   }
 
   baseFacts._renames = renames;
