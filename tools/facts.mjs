@@ -2,23 +2,14 @@ import crypto from "node:crypto";
 import YAML from "yaml";
 import { extractImageRegistry } from "./from-code.mjs";
 import { getMaxFileBytes, getMaxFileMb } from "./settings.mjs";
-export function isTruthyFlag(v) {
-  if (typeof v === "boolean") return v === true;
-  if (v == null) return false;
-  const s = String(v).trim().toLowerCase();
-  if (s === "true") return true;
-  if (s === "yes" || s === "on" || s === "y") return true;
-  // Compose interpolation ${NAME:-DEFAULT} or ${NAME-DEFAULT}: resolve the default and pass it through.
-  const interpMatch = s.match(/^\$\{([^}:-]+):?-(.+)\}$/);
-  if (interpMatch) {
-    const defaultVal = interpMatch[2].trim();
-    return isTruthyFlag(defaultVal);
-  }
-  // Bare ${NAME} with no default: cannot be resolved, so fail closed.
-  if (s.startsWith("${") && s.endsWith("}")) {
-    return true;
-  }
-  return false;
+export function isTruthyFlag(v, compose = false) {
+  const value = String(v ?? "").trim();
+  // Kubernetes callers retain the existing handling for a braced flag.
+  const resolved = compose || (value.startsWith("${") && value.endsWith("}"))
+    ? resolveComposeInterp(value) ?? "true"
+    : value;
+  const flag = resolved.toLowerCase();
+  return flag === "true" || flag === "yes" || flag === "on" || flag === "y";
 }
 import { parseSqlFacts, isSqlMigrationCandidate } from "./facts-sql.mjs";
 import { parseK8sFacts, isK8sManifest } from "./facts-k8s.mjs";
@@ -256,27 +247,42 @@ function splitOutsideCurly(str, delim) {
 }
 
 /**
- * Resolve a compose interpolation token to a concrete string, or null if
- * it cannot be resolved.
- *
- * `${NAME:-DEFAULT}` / `${NAME-DEFAULT}` -> DEFAULT
- * `${NAME}` with no default -> null (unknown)
+ * Resolve a Compose value without reading environment variables. A bare or
+ * required variable is unknown (null); an alternative for an unset variable is empty.
  */
-function resolveComposeInterp(token) {
-  // ${NAME:-DEFAULT} or ${NAME-DEFAULT}
-  const m = token.match(/^\$\{[^}:-]+:?-.+\}$/);
-  if (m) {
-    const body = token.slice(2, -1); // strip ${ and }
-    const colonIdx = body.indexOf(":-");
-    const dashIdx = body.indexOf("-");
-    if (colonIdx !== -1 && (dashIdx === -1 || colonIdx < dashIdx)) {
-      return body.slice(colonIdx + 2).trim(); // ${NAME:-DEFAULT}
+function resolveComposeInterp(value) {
+  const text = String(value ?? "").trim();
+  const tokens = /\$\$|\$\{[A-Za-z_]\w*(:-|\-|:\?|:\+)?|\$[A-Za-z_]\w*/g;
+  let result = "";
+  let end = 0;
+  for (let token; (token = tokens.exec(text)); ) {
+    result += text.slice(end, token.index);
+    end = tokens.lastIndex;
+    if (token[0] === "$$") {
+      result += "$";
+      continue;
     }
-    if (dashIdx !== -1) {
-      return body.slice(dashIdx + 1).trim(); // ${NAME-DEFAULT}
+    const operator = token[1];
+    if (!operator || operator === ":?") return null;
+
+    // Find the brace matching this expression, including any nested defaults.
+    const braces = /\$\{|\}/g;
+    braces.lastIndex = end;
+    let depth = 1;
+    let brace;
+    while ((brace = braces.exec(text))) {
+      depth += brace[0] === "}" ? -1 : 1;
+      if (depth === 0) break;
     }
+    if (!brace) return text; // unterminated: not an expression
+    if (operator !== ":+") {
+      const fallback = resolveComposeInterp(text.slice(end, brace.index));
+      if (fallback === null) return null;
+      result += fallback;
+    }
+    end = tokens.lastIndex = braces.lastIndex;
   }
-  return null;
+  return result + text.slice(end);
 }
 
 function parseComposePorts(rawPorts) {
@@ -295,13 +301,15 @@ function parseComposePorts(rawPorts) {
         bindAll: false
       });
     } else if (typeof p === "string") {
-      let str = p.trim();
-      let protocol = "tcp";
-      if (str.includes("/")) {
-        const slashIdx = str.lastIndexOf("/");
-        protocol = str.slice(slashIdx + 1).toLowerCase() || "tcp";
-        str = str.slice(0, slashIdx);
-      }
+      // A single expression can supply a whole binding. Split it after expansion
+      // and leave escaped dollars in that result untouched.
+      const wholePort = splitOutsideCurly(p, ":").length === 1 ? resolveComposeInterp(p) : null;
+      const resolvePart = wholePort === null ? resolveComposeInterp : part => part.trim();
+      const portAndProtocol = splitOutsideCurly(wholePort ?? p.trim(), "/");
+      const protocol = portAndProtocol.length > 1
+        ? resolvePart(portAndProtocol.pop())?.toLowerCase() || "tcp"
+        : "tcp";
+      const str = portAndProtocol.join("/");
       const ipv6Host = str.match(/^\[([^:\]]*:[^\]]*)\]\s*:/);
       const parts = splitOutsideCurly(ipv6Host ? str.slice(ipv6Host[0].length) : str, ":");
       if (ipv6Host) {
@@ -312,19 +320,14 @@ function parseComposePorts(rawPorts) {
         ports.push({
           host: null,
           hostIp: null,
-          container: parts[0].trim(),
+          container: resolvePart(parts[0]) ?? parts[0].trim(),
           protocol,
           published: false,
           bindAll: false
         });
       } else if (parts.length === 2) {
-        let hostPart = parts[0].trim();
-        const containerPart = parts[1].trim();
-        // Resolve interpolation in host port
-        if (hostPart.startsWith("${")) {
-          const resolved = resolveComposeInterp(hostPart);
-          if (resolved !== null) hostPart = resolved;
-        }
+        const hostPart = resolvePart(parts[0]) ?? parts[0].trim();
+        const containerPart = resolvePart(parts[1]) ?? parts[1].trim();
         const published = hostPart !== "";
         ports.push({
           host: published ? hostPart : null,
@@ -335,19 +338,9 @@ function parseComposePorts(rawPorts) {
           bindAll: published
         });
       } else if (parts.length === 3) {
-        let hostIp = parts[0].trim();
-        let hostPart = parts[1].trim();
-        const containerPart = parts[2].trim();
-        // Resolve interpolation in host IP and host port
-        if (hostIp.startsWith("${")) {
-          const resolved = resolveComposeInterp(hostIp);
-          if (resolved !== null) hostIp = resolved;
-          else hostIp = "0.0.0.0"; // unknown host IP -> all interfaces (fail closed)
-        }
-        if (hostPart.startsWith("${")) {
-          const resolved = resolveComposeInterp(hostPart);
-          if (resolved !== null) hostPart = resolved;
-        }
+        const hostIp = resolvePart(parts[0]) ?? "0.0.0.0";
+        const hostPart = resolvePart(parts[1]) ?? parts[1].trim();
+        const containerPart = resolvePart(parts[2]) ?? parts[2].trim();
         const published = hostPart !== "";
         const bindAll = published && isAllInterfacesIp(hostIp) && !isLoopbackIp(hostIp);
         ports.push({
@@ -360,10 +353,10 @@ function parseComposePorts(rawPorts) {
         });
       }
     } else if (typeof p === "object") {
-      const target = p.target != null ? String(p.target) : "";
-      const publishedPort = p.published != null && String(p.published).trim() !== "" ? String(p.published) : null;
-      const protocol = (p.protocol || "tcp").toLowerCase();
-      const hostIp = p.host_ip ? String(p.host_ip).trim() : "";
+      const target = resolveComposeInterp(p.target) ?? String(p.target);
+      const publishedPort = (resolveComposeInterp(p.published) ?? String(p.published)) || null;
+      const protocol = resolveComposeInterp(p.protocol)?.toLowerCase() || "tcp";
+      const hostIp = resolveComposeInterp(p.host_ip) ?? "0.0.0.0";
       const published = publishedPort !== null;
       const bindAll = published && isAllInterfacesIp(hostIp) && !isLoopbackIp(hostIp);
       ports.push({
@@ -445,41 +438,45 @@ function parseComposeFacts(filePath, content, getStableId, entities, relations, 
     const build = Boolean(svc.build);
 
     // 3. privileged
-    const privileged = isTruthyFlag(svc.privileged);
+    const privileged = isTruthyFlag(svc.privileged, true);
 
     // 4. networkModeHost
-    const networkModeHost = Boolean(
-      typeof svc.network_mode === "string" && svc.network_mode.trim().toLowerCase() === "host"
-    );
+    const networkModeHost = resolveComposeInterp(svc.network_mode)?.toLowerCase() === "host";
 
     // 5. capAdd
-    const capAdd = [];
-    if (Array.isArray(svc.cap_add)) {
-      for (const c of svc.cap_add) {
-        if (c != null) capAdd.push(String(c).trim());
-      }
-    } else if (typeof svc.cap_add === "string") {
-      capAdd.push(svc.cap_add.trim());
-    }
+    const rawCapabilities = Array.isArray(svc.cap_add) ? svc.cap_add : [svc.cap_add];
+    const capAdd = rawCapabilities.map(c => resolveComposeInterp(c) ?? String(c).trim()).filter(Boolean);
 
     // 6. hostMounts & dockerSocket
     const hostMounts = [];
     let dockerSocket = false;
     const rawVolumes = Array.isArray(svc.volumes) ? svc.volumes : [];
 
+    // Keep a Windows drive prefix (`C:\data`) as part of the source, not a separator.
+    // The next part must be a path: `x:/y:ro` is a named volume with a mode.
+    const mergeDrivePrefix = parts => {
+      if (parts.length >= 3 && /^[A-Za-z]$/.test(parts[0]) && /^[\\/]/.test(parts[1]) && /^(?:[\\/]|[A-Za-z]$)/.test(parts[2])) {
+        return [`${parts[0]}:${parts[1]}`, ...parts.slice(2)];
+      }
+      return parts;
+    };
+
     for (const v of rawVolumes) {
       if (v == null) continue;
       let hostPart = "";
       if (typeof v === "string") {
-        const trimmed = v.trim();
-        if (trimmed.includes("/var/run/docker.sock") || trimmed.includes("docker.sock")) {
+        const rawParts = splitOutsideCurly(v, ":");
+        const parts = rawParts.length === 1
+          ? mergeDrivePrefix(splitOutsideCurly(resolveComposeInterp(rawParts[0]) ?? "", ":"))
+          : mergeDrivePrefix(rawParts.map(part => resolveComposeInterp(part) ?? ""));
+        const [source, target = ""] = parts;
+        hostPart = source;
+        if (hostPart.includes("docker.sock") || target.includes("docker.sock")) {
           dockerSocket = true;
         }
-        const parts = trimmed.split(":");
-        hostPart = parts[0].trim();
       } else if (typeof v === "object") {
-        const srcStr = String(v.source || "").trim();
-        const tgtStr = String(v.target || "").trim();
+        const srcStr = resolveComposeInterp(v.source) ?? "";
+        const tgtStr = resolveComposeInterp(v.target) ?? "";
         if (srcStr.includes("/var/run/docker.sock") || tgtStr.includes("/var/run/docker.sock") || srcStr.includes("docker.sock")) {
           dockerSocket = true;
         }

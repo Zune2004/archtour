@@ -898,8 +898,9 @@ export function discoverFiles(dir = ".", opts = {}) {
             doc = JSON.parse(content);
           } catch (err) {
             if (/^(?:openapi.*|swagger.*)\.json$/i.test(filename) || /"openapi"\s*:|"swagger"\s*:/i.test(content)) {
-              skipped.push({ path: relPath, reason: err.message, error: err.message });
-              parseErrors.push({ path: relPath, error: err.message });
+              // Hand the malformed OpenAPI candidate to the facts parser so it records a parse error
+              // instead of silently dropping the file from route comparison and base coverage.
+              files.push({ path: relPath, fullPath, content, kind: "API" });
             } else if (hasTfTokens) {
               files.push({ path: relPath, fullPath, content, kind: "Terraform" });
             }

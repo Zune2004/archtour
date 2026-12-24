@@ -738,7 +738,7 @@ Candidate architecture files that cannot be scanned (e.g. Helm templates or file
 - **Changed file in a folder skipped by default** (dot-folders, `build/`, `out/`, `dist/`, `target/`, `vendor/`, `test(s)/`,
   `e2e/`, `examples/`, `sample(s)/`): `advisory` `file-not-checked` naming the folder. Pass `--include-tests` (Action input
   `include-tests: true`) or point `paths` at it to check it.
-- **Existing file that parsed in base and is now skipped or unparsable in head:** `advisory` `file-not-checked` plus the `soft` `parse-error-head` finding (see 8.8). Removals from that file are not reported as removed.
+- **Existing file that parsed in base and is now skipped or unparsable in head:** a skipped file gives the `advisory` `file-not-checked` finding; an unparsable one gives the `soft` `parse-error-head` finding (see 8.8). Removals from that file are not reported as removed.
 - **Base version skipped for size or unparsable, head version parsed:** blocking `soft` `file-not-checked` stating that the base version was not checked, so removals cannot be detected. Without it, a 6 MB base spec cut down to a handful of routes passed with no finding at all.
 
 In a comparison, an active `soft` finding exits 2 unless a `hard` finding takes precedence.
@@ -749,8 +749,11 @@ A renamed file inherits its base content only from a path the check reads. Renam
 **Changed files that cannot be checked get an advisory notice:** these never block by default (advisory
 `file-not-checked`, exit code unchanged with the recommended pack), one per file, capped at 20 per run with a summary
 line for the rest. An existing skip, parse error, or other finding takes precedence for that file.
-- Migrations written in code (`.rb`, `.ts`, `.js`, `.py`, `.java`, `.kt`, `.go`, `.xml`, `.php`, `.cs` inside a known
-  migrations folder, excluding index/test/spec/snapshot/lock files): `migration written in code is not read`.
+- Migrations written in code (`.rb`, `.ts`, `.js`, `.py`, `.java`, `.kt`, `.go`, `.xml`, `.php`, `.cs`) receive
+  `migration written in code is not read` when they are under a `migrate`, `migration`, `migrations`, `flyway` or
+  `changelog` folder and the filename starts with a digit or `V` followed by a digit, or when its
+  immediate parent folder starts with a digit. Files ending in `.rb`, `.py` or `.php` also qualify inside
+  `migrate` or `migrations` folders. Index, test, spec, snapshot and lock files are excluded.
 - A `.sql` file outside the known migration folders whose text contains `DROP TABLE`, `DROP COLUMN` or `TRUNCATE`:
   the notice names `--migration-dir <path>` so its folder can be added.
 - `values*.y(a)ml` or `*-values.y(a)ml` outside any chart folder, and Flux `HelmRelease` or Argo CD `Application`

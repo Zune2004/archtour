@@ -1,6 +1,6 @@
-import { diffSqlFacts } from "./facts-sql.mjs";
+import { diffSqlFacts, isSqlMigrationCandidate } from "./facts-sql.mjs";
 
-import { diffGraphQL } from "./facts-graphql.mjs";
+import { diffGraphQL, isGraphQLFile } from "./facts-graphql.mjs";
 import { diffProto } from "./facts-proto.mjs";
 import { diffTerraformFacts } from "./facts-terraform.mjs";
 
@@ -54,6 +54,7 @@ function runAsRootState(attrs) {
 }
 
 const normPath = p => (p || "").replace(/\\/g, "/");
+const directory = file => file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : ".";
 const entityFile = entity => normPath(entity.source?.file);
 const modelKey = (name, entity) => JSON.stringify([name, entityFile(entity)]);
 
@@ -1081,7 +1082,9 @@ export function diffFacts(base = {}, head = {}) {
 
   // Collect parse errors from base or head
   const allParseErrors = [...(base?.parseErrors || []), ...(head?.parseErrors || [])];
-  const failedFiles = new Set(allParseErrors.map(e => e.file || e.path).filter(Boolean));
+  const failedFiles = new Set(allParseErrors.map(e => normPath(e.file || e.path)).filter(Boolean));
+  const failedGraphQLDirs = new Set([...failedFiles].filter(isGraphQLFile).map(directory));
+  const failedSqlDirs = new Set([...failedFiles].filter(file => isSqlMigrationCandidate(file)).map(directory));
 
   const baseParseErrors = base?.parseErrors || [];
   const headParseErrors = head?.parseErrors || [];
@@ -1131,16 +1134,11 @@ export function diffFacts(base = {}, head = {}) {
   }
 
   function isFromFileWithParseError(source) {
-    if (!source?.file) return false;
-    if (failedFiles.has(source.file)) return true;
-    const sNorm = source.file.replace(/\\/g, "/");
-    const sDir = sNorm.includes("/") ? sNorm.slice(0, sNorm.lastIndexOf("/")) : ".";
-    for (const ff of failedFiles) {
-      const fNorm = ff.replace(/\\/g, "/");
-      const fDir = fNorm.includes("/") ? fNorm.slice(0, fNorm.lastIndexOf("/")) : ".";
-      if (sDir === fDir) return true;
-    }
-    return false;
+    const file = normPath(source?.file);
+    if (!file) return false;
+    return failedFiles.has(file) ||
+      (isGraphQLFile(file) && failedGraphQLDirs.has(directory(file))) ||
+      (failedSqlDirs.has(directory(file)) && isSqlMigrationCandidate(file));
   }
 
   const layers = entityLayers(baseList, headList, baseEntities, headEntities);
@@ -1226,11 +1224,31 @@ export function diffFacts(base = {}, head = {}) {
     }
   }
 
-  // 5. SQL Migration events
-  diffSqlFacts(base, head, events, isTruncated);
+  // An unreadable migration is still present. Exclude it from history deletion and rename detection.
+  const sqlBase = failedSqlDirs.size ? {
+    ...base,
+    sources: baseSources.filter(source => !failedFiles.has(normPath(source.path)))
+  } : base;
+  diffSqlFacts(sqlBase, head, events, isTruncated);
+  // Replay can lose columns attributed to later migrations. Keep explicit DROP statements visible.
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.type === "db.field_removed" && event.kind === "db.column" && isFromFileWithParseError(event.source)) {
+      events.splice(i, 1);
+    }
+  }
 
-  // 5. GraphQL breaking and dangerous changes
-  const gqlEvents = diffGraphQL(base, head, baseEntities, headEntities);
+  // Read failures can leave a partial schema or no schema for a directory.
+  function withUnreadableGraphQL(facts, parseErrors) {
+    const dirs = new Set(parseErrors.map(e => normPath(e.file || e.path)).filter(isGraphQLFile).map(directory));
+    if (!dirs.size) return facts;
+    const schemas = (facts?._graphqlSchemas || []).filter(schema => !dirs.has(schema.dir));
+    return { ...facts, _graphqlSchemas: [...schemas, ...Array.from(dirs, dir => ({ dir, schema: null }))] };
+  }
+  const gqlEvents = diffGraphQL(
+    withUnreadableGraphQL(base, baseParseErrors), withUnreadableGraphQL(head, headParseErrors),
+    baseEntities, headEntities
+  );
   events.push(...gqlEvents);
 
   // 6. Protobuf events

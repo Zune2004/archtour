@@ -815,21 +815,18 @@ function markChartTemplatesSkipped(files, chartDirDisplay, reason) {
 const CODE_MIGRATION_EXTENSIONS = new Set([".rb", ".ts", ".js", ".py", ".java", ".kt", ".go", ".xml", ".php", ".cs"]);
 const CODE_MIGRATION_EXCLUDE_TOKENS = new Set(["index", "test", "tests", "testing", "spec", "specs", "snapshot", "snapshots", "lock", "locks"]);
 
-// Same folder test as isSqlMigrationCandidate, applied to a synthetic .sql file in the same folder.
-function isInMigrationsFolder(relPath) {
-  const norm = String(relPath || "").replace(/\\/g, "/");
-  const dir = norm.includes("/") ? norm.slice(0, norm.lastIndexOf("/")) : "";
-  const probeName = "__archtour_migration_probe__.sql";
-  const probePath = dir ? `${dir}/${probeName}` : probeName;
-  return isSqlMigrationCandidate(probePath, "", probeName);
-}
+const MIGRATION_LANGUAGE_EXTENSIONS = new Set([".rb", ".py", ".php"]);
 
-function isCodeMigrationCandidateName(filename) {
-  const lower = String(filename || "").toLowerCase();
-  const ext = path.extname(lower);
-  if (!CODE_MIGRATION_EXTENSIONS.has(ext)) return false;
-  const tokens = lower.split(/[._-]+/).filter(Boolean);
-  return !tokens.some(token => CODE_MIGRATION_EXCLUDE_TOKENS.has(token));
+export function isCodeMigrationCandidate(relPath) {
+  const segments = relPath.replace(/\\/g, "/").toLowerCase().split("/");
+  const filename = segments.pop();
+  const ext = path.extname(filename);
+  if (!CODE_MIGRATION_EXTENSIONS.has(ext) || !segments.some(dir => /^(?:migrate|migrations?|flyway|changelog)$/.test(dir))) return false;
+  const tokens = filename.split(/[._-]+/);
+  if (tokens.some(token => CODE_MIGRATION_EXCLUDE_TOKENS.has(token))) return false;
+
+  return /^v?\d/.test(filename) || /^\d/.test(segments.at(-1) ?? "") ||
+    (MIGRATION_LANGUAGE_EXTENSIONS.has(ext) && segments.some(dir => dir === "migrate" || dir === "migrations"));
 }
 
 function sqlHasDangerousDdl(content) {
@@ -1419,7 +1416,7 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
     const filename = path.posix.basename(file);
     const yaml = /\.ya?ml$/i.test(filename);
     const values = yaml && isValuesFileOutsideChartName(filename);
-    const code = isCodeMigrationCandidateName(filename) && isInMigrationsFolder(shown);
+    const code = isCodeMigrationCandidate(shown);
     const sql = /\.sql$/i.test(filename) && !isSqlMigrationCandidate(shown, path.resolve(rootDir, file), filename);
     if (!yaml && !code && !sql) continue;
 

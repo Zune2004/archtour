@@ -1203,7 +1203,13 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
       for (const ent of headFacts?.entities || []) {
         if (ent?.source?.file) headParsed.add(normPath(ent.source.file));
       }
-      const baseChecked = new Set((baseFacts?.sources || []).map(src => normPath(src.path)));
+      const baseParseErrorFiles = new Set();
+      for (const e of Array.isArray(baseFacts?.parseErrors) ? baseFacts.parseErrors : []) {
+        if (e && (e.file || e.path)) baseParseErrorFiles.add(normPath(e.file || e.path));
+      }
+      const baseChecked = new Set((baseFacts?.sources || [])
+        .map(src => normPath(src.path))
+        .filter(file => !baseParseErrorFiles.has(file)));
       const baseProblems = new Map();
       for (const s of Array.isArray(baseFacts?.skipped) ? baseFacts.skipped : []) {
         if (s?.path) baseProblems.set(normPath(s.path), s.reason || "skipped");
@@ -2048,7 +2054,12 @@ export function formatMarkdownReport(findingsArg = [], optsArg = {}) {
     const label = skipNotices.length === 1 ? "1 changed file not checked" : `${skipNotices.length} changed files not checked`;
     const pathParts = [];
     for (const s of skipNotices.slice(0, 50)) {
-      pathParts.push(`- ${codeSpan(formatFindingLocation(s))}`);
+      const file = s.source?.file || s.event?.source?.file;
+      if (file === "(other changed files)" && s.message) {
+        pathParts.push(`- ${mdText(s.message)}`);
+      } else {
+        pathParts.push(`- ${codeSpan(formatFindingLocation(s))}`);
+      }
     }
     if (skipNotices.length > 50) {
       pathParts.push(`- ... and ${skipNotices.length - 50} more (see the job log)`);
