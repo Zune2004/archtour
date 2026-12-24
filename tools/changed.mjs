@@ -1137,12 +1137,17 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
     const query = `${mergeBase}:${gitPath}`;
 
     batchQueries.push(query);
-    queryMeta.push({ shown, fullPath, query });
+    queryMeta.push({ shown, fullPath, query, renamed: gitPath !== relPath });
   }
 
   const batchResults = await batchCatFile(rootDir, batchQueries);
 
+  // The sibling listing also returns the old path of a renamed file. Its content is already read under the new path:
+  // reading it twice would show one model as two and report the second as removed.
+  const readAsRenamed = new Set(queryMeta.filter(m => m.renamed).map(m => m.query));
+
   for (const meta of queryMeta) {
+    if (!meta.renamed && readAsRenamed.has(meta.query)) continue;
     const res = batchResults.get(meta.query);
     if (res && res.content != null) {
       let content = res.content;

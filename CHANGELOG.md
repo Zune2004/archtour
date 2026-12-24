@@ -11,6 +11,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Report added, edited, or removed non-template Helm chart files as not checked in two-folder comparisons.
 - Report edits to non-template files or files over the size cap already skipped in base as advisory `file-not-checked`, subject to the base policy. Edits to files skipped as Helm templates still block by default.
 
+### Fixed: dangerous changes that passed
+- Resources with the same name in several files (for example `Deployment/web` in `dev/` and `prod/`, or a Compose service
+  in two files) are now compared file by file. Before, `--changed-from` compared only the last file, so a hard finding in
+  another file could be missed. State mode and baselines can show new findings for such files.
+- SQL: `CREATE TABLE IF NOT EXISTS x` no longer hides a later `DROP TABLE x`; replacing a table with a new empty one is
+  reported as a drop; `DELETE FROM` without `WHERE` is found inside a `WITH` statement; MySQL `#` comments
+  no longer hide the statement after them.
+- Protobuf: `reserved N to max` and other large ranges are honoured; a field that changes between singular and `repeated`
+  is reported as a type change.
+- Compose: IPv6 port bindings such as `[::]:8080:80` are checked.
+- OpenAPI: `allOf` members and local `$ref` body schemas are followed for required fields; an empty security requirement (`{}`) counts as public
+  access; `trace` operations are tracked; a route removed from one spec is found when another spec still has it.
+- Terraform: public members in `google_storage_bucket_iam_policy` are found.
+- Kubernetes: dropping a non-root `runAsUser` is reported as `no-k8s-run-as-root`.
+
+### Fixed: harmless changes that were blocked
+- GraphQL: schemas with undeclared directives or scalars (Apollo Federation `@key`, `@link`, `@auth`, `DateTime`) or a bare
+  `extend type Query` are now checked instead of failing to parse on every edit. Several schemas moved together are paired
+  by content.
+- SQL: `RENAME COLUMN` gives the `sql-no-rename` warning only, not also a blocking "field removed".
+- Protobuf: `Request` and `.pkg.Request` are the same type.
+- Terraform: Azure and Google Cloud firewall rules that deny traffic are no longer reported as public ingress.
+- Kubernetes: a container without mounts is not reported for a hostPath volume that another container of the pod mounts.
+
+### Changed
+- GraphQL findings name the file of the schema that changed when several services declare the same type.
+- The message for a new Ingress without TLS says that it has no TLS instead of "removed". Level and rule are unchanged.
+
 ## [0.6.0] - 2026-12-01
 
 ### Added

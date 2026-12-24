@@ -5,6 +5,8 @@ export function isProtoFile(filePath) {
   return /\.proto$/i.test(base);
 }
 
+const MAX_PROTO_FIELD_NUMBER = 536870911;
+
 /**
  * Dependency-free tokenizer for proto2 and proto3 files.
  * Ignores comments (including multi-line with braces inside) and options safely.
@@ -156,6 +158,7 @@ function parseProtoTokens(tokens, filePath) {
   function parseReserved() {
     const numbers = [];
     const names = [];
+    const ranges = [];
     // reserved 1, 2, 9 to 11; OR reserved "foo", "bar";
     while (idx < len) {
       const t = tokens[idx++];
@@ -172,10 +175,15 @@ function parseProtoTokens(tokens, filePath) {
         if (peek().value === "to") {
           idx++; // consume 'to'
           const nextT = tokens[idx++];
-          const endNum = parseInt(nextT.value, 10);
+          const isMax = nextT.value === "max";
+          const endNum = isMax ? MAX_PROTO_FIELD_NUMBER : parseInt(nextT.value, 10);
           if (!isNaN(endNum)) {
-            for (let n = num; n <= endNum; n++) {
-              numbers.push(n);
+            if (isMax || endNum - num + 1 > 1000) {
+              ranges.push([num, endNum]);
+            } else {
+              for (let n = num; n <= endNum; n++) {
+                numbers.push(n);
+              }
             }
           } else {
             numbers.push(num);
@@ -187,7 +195,7 @@ function parseProtoTokens(tokens, filePath) {
         names.push(t.value);
       }
     }
-    return { numbers, names };
+    return { numbers, names, ranges };
   }
 
   let syntax = "proto2";
@@ -209,6 +217,7 @@ function parseProtoTokens(tokens, filePath) {
     const values = [];
     const reservedNumbers = [];
     const reservedNames = [];
+    const reservedRanges = [];
 
     while (idx < len) {
       const t = peek();
@@ -230,6 +239,7 @@ function parseProtoTokens(tokens, filePath) {
         const res = parseReserved();
         reservedNumbers.push(...res.numbers);
         reservedNames.push(...res.names);
+        reservedRanges.push(...res.ranges);
         continue;
       }
 
@@ -264,7 +274,8 @@ function parseProtoTokens(tokens, filePath) {
       line: enumLine,
       values,
       reservedNumbers,
-      reservedNames
+      reservedNames,
+      reservedRanges
     };
     enums.push(enm);
     return enm;
@@ -281,6 +292,7 @@ function parseProtoTokens(tokens, filePath) {
     const fields = [];
     const reservedNumbers = [];
     const reservedNames = [];
+    const reservedRanges = [];
     const nestedMessages = [];
     const nestedEnums = [];
 
@@ -315,6 +327,7 @@ function parseProtoTokens(tokens, filePath) {
         const res = parseReserved();
         reservedNumbers.push(...res.numbers);
         reservedNames.push(...res.names);
+        reservedRanges.push(...res.ranges);
         continue;
       }
 
@@ -423,6 +436,7 @@ function parseProtoTokens(tokens, filePath) {
       fields,
       reservedNumbers,
       reservedNames,
+      reservedRanges,
       nestedMessages,
       nestedEnums
     };
@@ -645,18 +659,22 @@ export function parseProtoFacts(filePath, content, getStableId, entities, relati
     const mSource = { file: filePath, line: msg.line };
     const mId = getStableId("proto.message", msg.fullName, mSource);
 
+    const msgAttrs = {
+      package: pkg,
+      name: msg.name,
+      fullName: msg.fullName,
+      reservedNumbers: msg.reservedNumbers,
+      reservedNames: msg.reservedNames
+    };
+    if (msg.reservedRanges.length > 0) {
+      msgAttrs.reservedRanges = msg.reservedRanges;
+    }
     entities.push({
       kind: "proto.message",
       id: mId,
       name: msg.fullName,
       source: mSource,
-      attrs: {
-        package: pkg,
-        name: msg.name,
-        fullName: msg.fullName,
-        reservedNumbers: msg.reservedNumbers,
-        reservedNames: msg.reservedNames
-      }
+      attrs: msgAttrs
     });
 
     for (const f of msg.fields) {
@@ -724,6 +742,50 @@ export function parseProtoFacts(filePath, content, getStableId, entities, relati
   return ast;
 }
 
+const PROTO_SCALAR_TYPES = new Set([
+  "double", "float", "int32", "int64", "uint32", "uint64",
+  "sint32", "sint64", "fixed32", "fixed64", "sfixed32", "sfixed64",
+  "bool", "string", "bytes"
+]);
+
+// Full names a type name can mean. A leading dot is a full name; else innermost scope outward, first declared match wins.
+// A type declared in a file that is not in the comparison (--changed-from) stays open: every scope is possible.
+function protoTypeCandidates(raw, scope, declared) {
+  if (raw.startsWith(".")) return [raw.slice(1)];
+  const parts = scope ? scope.split(".") : [];
+  const candidates = [];
+  for (let i = parts.length; i >= 0; i--) {
+    const candidate = [...parts.slice(0, i), raw].join(".");
+    if (declared.has(candidate)) return [candidate];
+    candidates.push(candidate);
+  }
+  return candidates;
+}
+
+// b and h are { type, scope, declared }: true when both spellings can name the same type.
+function sameProtoType(b, h) {
+  if (b.type === h.type) return true;
+  if (typeof b.type !== "string" || typeof h.type !== "string") return false;
+  const bMap = b.type.match(/^map<\s*([^,\s]+)\s*,\s*(.+?)\s*>$/);
+  const hMap = h.type.match(/^map<\s*([^,\s]+)\s*,\s*(.+?)\s*>$/);
+  if (bMap || hMap) {
+    return Boolean(bMap && hMap) && bMap[1] === hMap[1] && sameProtoType({ ...b, type: bMap[2] }, { ...h, type: hMap[2] });
+  }
+  if (PROTO_SCALAR_TYPES.has(b.type) || PROTO_SCALAR_TYPES.has(h.type)) return false;
+  const headNames = protoTypeCandidates(h.type, h.scope, h.declared);
+  return protoTypeCandidates(b.type, b.scope, b.declared).some(name => headNames.includes(name));
+}
+
+function isProtoNumberReserved(number, messageEntity) {
+  const attrs = messageEntity?.attrs;
+  if (!attrs) return false;
+  if ((attrs.reservedNumbers || []).includes(number)) return true;
+  for (const [from, to] of attrs.reservedRanges || []) {
+    if (number >= from && number <= to) return true;
+  }
+  return false;
+}
+
 /**
  * Computes protobuf diff events between base and head.
  */
@@ -765,6 +827,9 @@ export function diffProto(base = {}, head = {}, baseEntities = new Map(), headEn
 
   const baseEnumsMap = new Map(baseEnums.map(e => [e.attrs.fullName || e.name, e]));
   const headEnumsMap = new Map(headEnums.map(e => [e.attrs.fullName || e.name, e]));
+
+  const baseDeclaredTypes = new Set([...baseMessagesMap.keys(), ...baseEnumsMap.keys()]);
+  const headDeclaredTypes = new Set([...headMessagesMap.keys(), ...headEnumsMap.keys()]);
 
   // 1. proto.package_changed
   if (basePackages.length > 0 && headPackages.length > 0) {
@@ -824,8 +889,12 @@ export function diffProto(base = {}, head = {}, baseEntities = new Map(), headEn
       const bRpc = bRpcs.get(rpcName);
       if (!bRpc) continue;
 
-      const reqChanged = bRpc.request !== hRpc.request || bRpc.clientStreaming !== hRpc.clientStreaming;
-      const resChanged = bRpc.response !== hRpc.response || bRpc.serverStreaming !== hRpc.serverStreaming;
+      const side = (type, svc, declared) => ({ type, scope: svc.attrs.package || "", declared });
+      const reqTypeChanged = !sameProtoType(side(bRpc.request, baseSvc, baseDeclaredTypes), side(hRpc.request, headSvc, headDeclaredTypes));
+      const resTypeChanged = !sameProtoType(side(bRpc.response, baseSvc, baseDeclaredTypes), side(hRpc.response, headSvc, headDeclaredTypes));
+
+      const reqChanged = reqTypeChanged || bRpc.clientStreaming !== hRpc.clientStreaming;
+      const resChanged = resTypeChanged || bRpc.serverStreaming !== hRpc.serverStreaming;
 
       if (reqChanged || resChanged) {
         const bSig = `${bRpc.clientStreaming ? "stream " : ""}${bRpc.request} -> ${bRpc.serverStreaming ? "stream " : ""}${bRpc.response}`;
@@ -902,9 +971,6 @@ export function diffProto(base = {}, head = {}, baseEntities = new Map(), headEn
 
     const bFieldsByNumber = new Map(bFields.map(f => [f.attrs.number, f]));
 
-    const hReservedNumbers = new Set(headMsg.attrs.reservedNumbers || []);
-    const bReservedNumbers = new Set(baseMsg?.attrs.reservedNumbers || []);
-
     // Check head fields
     for (const hf of hFields) {
       const bf = bFieldsByName.get(hf.attrs.name);
@@ -929,7 +995,7 @@ export function diffProto(base = {}, head = {}, baseEntities = new Map(), headEn
       let reused = false;
       let reusedReason = "";
 
-      if (hReservedNumbers.has(hf.attrs.number) || bReservedNumbers.has(hf.attrs.number)) {
+      if (isProtoNumberReserved(hf.attrs.number, headMsg) || isProtoNumberReserved(hf.attrs.number, baseMsg)) {
         reused = true;
         reusedReason = "listed in reserved";
       }
@@ -967,15 +1033,22 @@ export function diffProto(base = {}, head = {}, baseEntities = new Map(), headEn
         }
 
         // proto.field_type_changed
-        if (bf.attrs.type !== hf.attrs.type) {
+        const wasRepeated = bf.attrs.label === "repeated";
+        const isRepeated = hf.attrs.label === "repeated";
+        if (wasRepeated !== isRepeated || !sameProtoType(
+          { type: bf.attrs.type, scope: mName, declared: baseDeclaredTypes },
+          { type: hf.attrs.type, scope: mName, declared: headDeclaredTypes }
+        )) {
+          const before = wasRepeated ? `repeated ${bf.attrs.type}` : bf.attrs.type;
+          const after = isRepeated ? `repeated ${hf.attrs.type}` : hf.attrs.type;
           events.push({
             type: "proto.field_type_changed",
             entityId: hf.id,
             kind: "proto.field",
-            before: bf.attrs.type,
-            after: hf.attrs.type,
+            before,
+            after,
             source: hf.source,
-            message: `Protobuf field '${hf.name}' type changed from '${bf.attrs.type}' to '${hf.attrs.type}'`
+            message: `Protobuf field '${hf.name}' type changed from '${before}' to '${after}'`
           });
         }
       }
@@ -986,7 +1059,7 @@ export function diffProto(base = {}, head = {}, baseEntities = new Map(), headEn
       for (const bf of bFields) {
         if (!hFieldsByName.has(bf.attrs.name)) {
           // Check if its number was added to reserved numbers in head
-          const isReservedInHead = hReservedNumbers.has(bf.attrs.number);
+          const isReservedInHead = isProtoNumberReserved(bf.attrs.number, headMsg);
           if (!isReservedInHead) {
             events.push({
               type: "proto.field_removed",

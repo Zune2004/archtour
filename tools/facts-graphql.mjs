@@ -13,12 +13,122 @@ import {
   isInputObjectType,
   isScalarType,
   isNonNullType,
-  printSchema,
+  print,
+  specifiedDirectives,
+  visit,
   Kind
 } from "graphql";
 import path from "node:path";
 
 const STANDARD_SCALARS = new Set(["String", "Int", "Float", "Boolean", "ID"]);
+
+const TYPE_DEFINITION_KINDS = new Set([
+  Kind.SCALAR_TYPE_DEFINITION,
+  Kind.OBJECT_TYPE_DEFINITION,
+  Kind.INTERFACE_TYPE_DEFINITION,
+  Kind.UNION_TYPE_DEFINITION,
+  Kind.ENUM_TYPE_DEFINITION,
+  Kind.INPUT_OBJECT_TYPE_DEFINITION
+]);
+
+const EXTENSION_TO_DEFINITION = new Map([
+  [Kind.SCALAR_TYPE_EXTENSION, Kind.SCALAR_TYPE_DEFINITION],
+  [Kind.OBJECT_TYPE_EXTENSION, Kind.OBJECT_TYPE_DEFINITION],
+  [Kind.INTERFACE_TYPE_EXTENSION, Kind.INTERFACE_TYPE_DEFINITION],
+  [Kind.UNION_TYPE_EXTENSION, Kind.UNION_TYPE_DEFINITION],
+  [Kind.ENUM_TYPE_EXTENSION, Kind.ENUM_TYPE_DEFINITION],
+  [Kind.INPUT_OBJECT_TYPE_EXTENSION, Kind.INPUT_OBJECT_TYPE_DEFINITION]
+]);
+
+function placeholderDefinition(name, kind) {
+  const sdl = kind === "OBJECT"
+    ? `type ${name} { _archtourUnknown: Boolean }`
+    : kind === "INTERFACE"
+      ? `interface ${name} { _archtourUnknown: Boolean }`
+      : `scalar ${name}`;
+  return parse(new Source(sdl, "archtour-placeholder")).definitions[0];
+}
+
+// Normalise federation/framework SDL so buildASTSchema stays strict on duplicate types and other real errors:
+// drop unknown directive usages, turn a lone type/schema extension into its definition and add placeholders for unknown types.
+function normalizeGraphQLDocument(doc) {
+  const knownDirectives = new Set(specifiedDirectives.map(d => d.name));
+  for (const def of doc.definitions) {
+    if (def.kind === Kind.DIRECTIVE_DEFINITION) knownDirectives.add(def.name.value);
+  }
+
+  const withoutUnknownDirectives = visit(doc, {
+    enter(node) {
+      if (!Array.isArray(node.directives)) return;
+      const kept = node.directives.filter(d => knownDirectives.has(d.name.value));
+      if (kept.length !== node.directives.length) return { ...node, directives: kept };
+    }
+  });
+
+  const definedTypes = new Set();
+  for (const def of withoutUnknownDirectives.definitions) {
+    if (TYPE_DEFINITION_KINDS.has(def.kind)) definedTypes.add(def.name.value);
+  }
+  const hasSchemaDefinition = withoutUnknownDirectives.definitions.some(d => d.kind === Kind.SCHEMA_DEFINITION);
+  let schemaConverted = false;
+  const definitions = [];
+  for (const def of withoutUnknownDirectives.definitions) {
+    const definitionKind = EXTENSION_TO_DEFINITION.get(def.kind);
+    if (definitionKind) {
+      const name = def.name.value;
+      if (!definedTypes.has(name)) {
+        definedTypes.add(name);
+        definitions.push({ ...def, kind: definitionKind });
+      } else {
+        definitions.push(def);
+      }
+      continue;
+    }
+    if (def.kind === Kind.SCHEMA_EXTENSION) {
+      if (hasSchemaDefinition) {
+        definitions.push(def);
+        continue;
+      }
+      const hasContent = (def.operationTypes?.length || 0) > 0 || (def.directives?.length || 0) > 0;
+      if (!hasContent) continue;
+      if (!schemaConverted) {
+        schemaConverted = true;
+        definitions.push({ ...def, kind: Kind.SCHEMA_DEFINITION });
+      } else {
+        definitions.push(def);
+      }
+      continue;
+    }
+    definitions.push(def);
+  }
+
+  const baseDoc = { ...withoutUnknownDirectives, definitions };
+  const unknownKinds = new Map();
+  const kindRank = { SCALAR: 0, INTERFACE: 1, OBJECT: 2 };
+  visit(baseDoc, {
+    NamedType(node, _key, parent) {
+      const name = node.name.value;
+      if (definedTypes.has(name) || STANDARD_SCALARS.has(name)) return;
+      let kind = "SCALAR";
+      if (parent && (parent.kind === Kind.UNION_TYPE_DEFINITION || parent.kind === Kind.UNION_TYPE_EXTENSION) && Array.isArray(parent.types)) {
+        kind = "OBJECT";
+      } else if (parent && (
+        parent.kind === Kind.OBJECT_TYPE_DEFINITION || parent.kind === Kind.OBJECT_TYPE_EXTENSION ||
+        parent.kind === Kind.INTERFACE_TYPE_DEFINITION || parent.kind === Kind.INTERFACE_TYPE_EXTENSION
+      ) && Array.isArray(parent.interfaces)) {
+        kind = "INTERFACE";
+      }
+      const previous = unknownKinds.get(name);
+      if (!previous || kindRank[kind] > kindRank[previous]) unknownKinds.set(name, kind);
+    }
+  });
+
+  const unknownTypes = [...unknownKinds.keys()].sort();
+  for (const name of unknownTypes) {
+    definitions.push(placeholderDefinition(name, unknownKinds.get(name)));
+  }
+  return { doc: { ...baseDoc, definitions }, unknownTypes };
+}
 
 export function isGraphQLFile(filePath) {
   const base = path.basename(filePath);
@@ -100,8 +210,13 @@ export function parseGraphQLFacts(filesInDir, dirPath, getStableId, entities, re
   }
 
   let schema;
+  let normalizedDoc = null;
+  let unknownTypes = [];
   try {
-    schema = buildASTSchema(unifiedDoc);
+    const normalized = normalizeGraphQLDocument(unifiedDoc);
+    normalizedDoc = normalized.doc;
+    unknownTypes = normalized.unknownTypes;
+    schema = buildASTSchema(normalizedDoc);
   } catch (err) {
     const firstPath = sortedFiles[0]?.path || dirPath;
     const errEntry = {
@@ -117,11 +232,13 @@ export function parseGraphQLFacts(filesInDir, dirPath, getStableId, entities, re
 
   // 3. Extract facts: gql.type {name, kind}, gql.field {type, name, returnType, args [{name, type, required}]}
   const typeMap = schema.getTypeMap();
+  const unknownSet = new Set(unknownTypes);
 
   for (const [typeName, type] of Object.entries(typeMap)) {
-    // Filter out internal introspection types (__*) and built-in standard scalars without user astNode
+    // Filter out internal introspection types (__*), built-in standard scalars without user astNode and placeholders
     if (typeName.startsWith("__")) continue;
     if (STANDARD_SCALARS.has(typeName) && !type.astNode) continue;
+    if (unknownSet.has(typeName)) continue;
 
     let kind = "OBJECT";
     if (isObjectType(type)) kind = "OBJECT";
@@ -204,14 +321,15 @@ export function parseGraphQLFacts(filesInDir, dirPath, getStableId, entities, re
 
   let sdl = "";
   try {
-    sdl = printSchema(schema);
+    sdl = print(normalizedDoc);
   } catch {}
 
   return {
     dir: dirPath,
     schema,
     sdl,
-    files: sortedFiles.map(f => f.path)
+    files: sortedFiles.map(f => f.path),
+    unknownTypes
   };
 }
 
@@ -337,11 +455,53 @@ function resolveGraphQLEntity(description, dir, primaryEntities, fallbackEntitie
   return { entityId, source };
 }
 
+// Only a finding about the placeholder type itself: dropping an interface or a union member of an unknown type is a real change.
+function entityTouchesPlaceholder(entityId, placeholders) {
+  const owner = String(entityId).split(":")[1]?.split(".")[0];
+  return placeholders.has(owner);
+}
+
+function unknownTypeParseEvents(baseEntry, headEntry, dir, events) {
+  if (!headEntry) return;
+  const headUnknown = Array.isArray(headEntry.unknownTypes) ? headEntry.unknownTypes : [];
+  if (headUnknown.length === 0) return;
+  const file = headEntry.files?.[0] || dir;
+  if (!baseEntry) {
+    for (const name of headUnknown) {
+      const detail = `Unknown type "${name}"`;
+      events.push({
+        type: "parse.error_new_file",
+        entityId: `file:${file}`,
+        kind: "file",
+        source: { file, line: 1 },
+        after: detail,
+        error: detail,
+        message: `New file '${file}' failed to parse: ${detail}`
+      });
+    }
+    return;
+  }
+  const baseUnknown = new Set(Array.isArray(baseEntry.unknownTypes) ? baseEntry.unknownTypes : []);
+  for (const name of headUnknown) {
+    if (baseUnknown.has(name)) continue;
+    const detail = `Unknown type "${name}"`;
+    events.push({
+      type: "parse.error_head",
+      entityId: `file:${file}`,
+      kind: "file",
+      source: { file, line: 1 },
+      after: detail,
+      error: detail,
+      message: detail
+    });
+  }
+}
+
 /**
  * Computes GraphQL schema diffs between base and head.
  * Emits `gql.breaking` and `gql.dangerous` changes from graphql-js.
  */
-function emitGraphQLEvents(baseSchema, headSchema, dir, events, baseEntities, headEntities) {
+function emitGraphQLEvents(baseSchema, headSchema, dir, events, baseEntities, headEntities, placeholders, base, head) {
   let breaking = [];
   let dangerous = [];
   try {
@@ -354,8 +514,13 @@ function emitGraphQLEvents(baseSchema, headSchema, dir, events, baseEntities, he
   const filteredBreaking = breaking.filter(c => !isStandardScalarChange(c));
   const filteredDangerous = dangerous.filter(c => !isStandardScalarChange(c));
 
+  // A moved schema has another folder in head: base is searched by its own folder, head falls back to all entities.
+  baseEntities = entitiesForDir(baseEntities, base.entities, dir);
+  headEntities = entitiesForDir(headEntities, head.entities, dir);
+
   for (const c of filteredBreaking) {
     const { entityId, source } = resolveGraphQLEntity(c.description, dir, baseEntities, headEntities);
+    if (entityTouchesPlaceholder(entityId, placeholders)) continue;
 
     events.push({
       type: "gql.breaking",
@@ -369,6 +534,7 @@ function emitGraphQLEvents(baseSchema, headSchema, dir, events, baseEntities, he
 
   for (const c of filteredDangerous) {
     const { entityId, source } = resolveGraphQLEntity(c.description, dir, headEntities, baseEntities);
+    if (entityTouchesPlaceholder(entityId, placeholders)) continue;
 
     events.push({
       type: "gql.dangerous",
@@ -379,6 +545,20 @@ function emitGraphQLEvents(baseSchema, headSchema, dir, events, baseEntities, he
       message: c.description
     });
   }
+}
+
+// Two services often declare the same type (Query, User). Look names up in this schema's folder first, so a finding
+// names the file that changed.
+function entitiesForDir(allEntities, list, dir) {
+  const scoped = new Map(allEntities);
+  for (const e of list || []) {
+    if (!e.kind?.startsWith("gql.")) continue;
+    const file = (e.source?.file || "").replace(/\\/g, "/");
+    if ((file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : ".") !== dir) continue;
+    const id = e.kind === "gql.field" ? `gql.field:${e.attrs?.type}.${e.name}` : `${e.kind}:${e.name}`;
+    scoped.set(id, { ...e, id });
+  }
+  return scoped;
 }
 
 export function diffGraphQL(base = {}, head = {}, baseEntities = new Map(), headEntities = new Map()) {
@@ -407,56 +587,125 @@ export function diffGraphQL(base = {}, head = {}, baseEntities = new Map(), head
       } catch {}
     }
 
+    unknownTypeParseEvents(baseEntry, headEntry, dir, events);
+
     // If base or head failed to build in this directory, do not compute breaking/dangerous changes
     if (baseEntry && !baseEntry.schema) continue;
     if (headEntry && !headEntry.schema) continue;
 
     // If both schemas are present, run findBreakingChanges and findDangerousChanges
     if (baseEntry?.schema && headEntry?.schema) {
-      emitGraphQLEvents(baseEntry.schema, headEntry.schema, dir, events, baseEntities, headEntities);
+      const placeholders = new Set([
+        ...(baseEntry.unknownTypes || []),
+        ...(headEntry.unknownTypes || [])
+      ]);
+      emitGraphQLEvents(baseEntry.schema, headEntry.schema, dir, events, baseEntities, headEntities, placeholders, base, head);
       usedHeadDirs.add(dir);
     }
   }
 
   // Handle deleted GraphQL schemas: base folder with no head entry
-  // Build comparison target from new head folders (in head but not in base)
+  const deletedEntries = [];
   for (const dir of baseDirs) {
     if (headDirs.has(dir)) continue; // already handled above (or no head entry)
     if (!baseSchemas.some(s => s.dir === dir)) continue;
     const baseEntry = baseSchemas.find(s => s.dir === dir);
     if (!baseEntry?.schema) continue;
+    deletedEntries.push({ dir, baseEntry });
+  }
+
+  // (a) First pair every removed folder with an unused new folder that has an identical SDL
+  const pairedRemovedDirs = new Set();
+  for (const { dir, baseEntry } of deletedEntries) {
+    const matchDir = [...headDirs].find(d => {
+      if (baseDirs.has(d) || usedHeadDirs.has(d)) return false;
+      const newEntry = headSchemas.find(s => s.dir === d);
+      return Boolean(baseEntry.sdl && newEntry?.sdl === baseEntry.sdl && newEntry?.schema);
+    });
+    if (!matchDir) continue;
+    const newEntry = headSchemas.find(s => s.dir === matchDir);
+    usedHeadDirs.add(matchDir);
+    pairedRemovedDirs.add(dir);
+    const placeholders = new Set([
+      ...(baseEntry.unknownTypes || []),
+      ...(newEntry.unknownTypes || [])
+    ]);
+    emitGraphQLEvents(baseEntry.schema, newEntry.schema, dir, events, baseEntities, headEntities, placeholders, base, head);
+  }
+
+  // Build comparison target from new head folders (in head but not in base)
+  for (const { dir, baseEntry } of deletedEntries) {
+    if (pairedRemovedDirs.has(dir)) continue;
 
     // Find new head folders not in base
     const newHeadDirs = [...headDirs].filter(d => !baseDirs.has(d) && !usedHeadDirs.has(d));
     let targetSchema = null;
+    let targetUnknownTypes = [];
 
+    // (b) Merge SDL from all unused new head folders; mark them used only when the merge builds
     if (newHeadDirs.length > 0) {
-      // Merge SDL from new head folders
       const sdls = [];
+      const contributors = [];
       for (const newDir of newHeadDirs) {
         const newEntry = headSchemas.find(s => s.dir === newDir);
         if (newEntry && newEntry.sdl) {
           sdls.push(newEntry.sdl);
-          usedHeadDirs.add(newDir);
+          contributors.push(newDir);
         }
       }
       if (sdls.length > 0) {
         const mergedSdl = sdls.join("\n");
         try {
           targetSchema = buildSchema(mergedSdl);
+          if (targetSchema) {
+            for (const newDir of contributors) {
+              usedHeadDirs.add(newDir);
+              targetUnknownTypes.push(...(headSchemas.find(s => s.dir === newDir)?.unknownTypes || []));
+            }
+          }
         } catch {}
       }
     }
 
+    // (c) Merge failed: pick the single unused new folder with the fewest breaking changes
     if (!targetSchema) {
-      // Use empty schema placeholder
+      let bestDir = null;
+      let bestCount = Infinity;
+      for (const newDir of newHeadDirs) {
+        const newEntry = headSchemas.find(s => s.dir === newDir);
+        if (!newEntry?.schema) continue;
+        let count;
+        try {
+          count = findBreakingChanges(baseEntry.schema, newEntry.schema).length;
+        } catch {
+          continue;
+        }
+        if (count < bestCount) {
+          bestCount = count;
+          bestDir = newDir;
+        }
+      }
+      if (bestDir) {
+        const newEntry = headSchemas.find(s => s.dir === bestDir);
+        targetSchema = newEntry.schema;
+        usedHeadDirs.add(bestDir);
+        targetUnknownTypes = [...(newEntry.unknownTypes || [])];
+      }
+    }
+
+    // (d) Use empty schema placeholder
+    if (!targetSchema) {
       try {
         targetSchema = buildSchema("type Query { _archtourEmpty: Boolean }");
       } catch {}
     }
 
     if (targetSchema) {
-      emitGraphQLEvents(baseEntry.schema, targetSchema, dir, events, baseEntities, headEntities);
+      const placeholders = new Set([
+        ...(baseEntry.unknownTypes || []),
+        ...targetUnknownTypes
+      ]);
+      emitGraphQLEvents(baseEntry.schema, targetSchema, dir, events, baseEntities, headEntities, placeholders, base, head);
     }
   }
 

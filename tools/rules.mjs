@@ -885,6 +885,12 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
   const events = diffResult.events || [];
   const headEntities = new Map((headFacts.entities || []).map(e => [e.id, e]));
   const baseEntities = new Map((baseFacts.entities || []).map(e => [e.id, e]));
+  const entityFileKey = (id, file) => JSON.stringify([id, file]);
+  const indexEntitiesByFile = entities => new Map(
+    (entities || []).filter(e => e.source?.file).map(e => [entityFileKey(e.id, e.source.file), e])
+  );
+  const headEntitiesByFile = indexEntitiesByFile(headFacts.entities);
+  const baseEntitiesByFile = indexEntitiesByFile(baseFacts.entities);
 
   const now = opts.now ? new Date(opts.now) : new Date();
   const todayStr = now.toISOString().slice(0, 10);
@@ -892,7 +898,9 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
   for (const ev of events) {
     const headEnt = headEntities.get(ev.entityId);
     const baseEnt = baseEntities.get(ev.entityId);
-    const entity = headEnt || baseEnt;
+    const file = ev.source?.file;
+    const key = entityFileKey(ev.entityId, file);
+    const entity = (file && (headEntitiesByFile.get(key) || baseEntitiesByFile.get(key))) || headEnt || baseEnt;
 
     for (const rule of rules) {
       if (rule.level === "off") continue;

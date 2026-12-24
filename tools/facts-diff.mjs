@@ -52,178 +52,193 @@ function runAsRootState(attrs) {
   return { after: "runAsNonRoot: false", text: "sets runAsNonRoot: false (may run as root)" };
 }
 
-export function diffFacts(base = {}, head = {}) {
-  const isTruncated = Boolean(base?.truncated || head?.truncated);
-  const events = [];
+const normPath = p => (p || "").replace(/\\/g, "/");
+const entityFile = entity => normPath(entity.source?.file);
+const modelKey = (name, entity) => JSON.stringify([name, entityFile(entity)]);
 
-  const baseEntities = new Map((base?.entities || []).map(e => [e.id, e]));
-  const headEntities = new Map((head?.entities || []).map(e => [e.id, e]));
+function groupRepeatableEntities(entities) {
+  const byId = new Map();
+  for (const entity of entities) {
+    const { id, kind } = entity;
+    if (kind !== "service" && kind !== "db.model" && kind !== "db.field" &&
+        kind !== "api.route" && !kind?.startsWith("k8s.")) continue;
+    if (!byId.has(id)) byId.set(id, []);
+    byId.get(id).push(entity);
+  }
+  return byId;
+}
 
-  // Collect parse errors from base or head
-  const allParseErrors = [...(base?.parseErrors || []), ...(head?.parseErrors || [])];
-  const failedFiles = new Set(allParseErrors.map(e => e.file || e.path).filter(Boolean));
+function entityLayers(baseList, headList, baseEntities, headEntities) {
+  const layers = [{ base: new Map(baseEntities), head: new Map(headEntities) }];
+  const baseGroups = groupRepeatableEntities(baseList);
+  const headGroups = groupRepeatableEntities(headList);
+  for (const id of new Set([...baseGroups.keys(), ...headGroups.keys()])) {
+    const before = baseGroups.get(id) || [];
+    const after = headGroups.get(id) || [];
+    if (before.length <= 1 && after.length <= 1) continue;
 
-  const baseParseErrors = base?.parseErrors || [];
-  const headParseErrors = head?.parseErrors || [];
-  const baseSources = base?.sources || [];
+    // Match same-file occurrences first, consuming each file's head indices in order.
+    const headIndices = new Map();
+    for (let i = after.length - 1; i >= 0; i--) {
+      const file = entityFile(after[i]);
+      if (!file) continue;
+      if (!headIndices.has(file)) headIndices.set(file, []);
+      headIndices.get(file).push(i);
+    }
+    const pairedHead = new Set();
+    const remainingBase = [];
+    const pairs = [];
+    for (const entity of before) {
+      const index = headIndices.get(entityFile(entity))?.pop();
+      if (index === undefined) {
+        remainingBase.push(entity);
+      } else {
+        pairedHead.add(index);
+        pairs.push([entity, after[index]]);
+      }
+    }
+    const remainingHead = after.filter((_, index) => !pairedHead.has(index));
+    for (let i = 0; i < Math.max(remainingBase.length, remainingHead.length); i++) {
+      pairs.push([remainingBase[i], remainingHead[i]]);
+    }
+    for (const [i, [base, head]] of pairs.entries()) {
+      const layer = (layers[i] ??= { base: new Map(), head: new Map() });
+      if (base) layer.base.set(id, base);
+      if (head) layer.head.set(id, head);
+    }
+  }
+  return layers;
+}
 
-  const normPath = p => (p || "").replace(/\\/g, "/");
-  const baseSourcesMap = new Map(baseSources.map(s => [normPath(s.path), s]));
-  const baseParseErrorsMap = new Map(baseParseErrors.map(e => [normPath(e.file || e.path), e]));
-
-  for (const hErr of headParseErrors) {
-    const fPath = hErr.file || hErr.path;
-    const normF = normPath(fPath);
-    const errSource = { file: fPath, line: hErr.line || 1 };
-    const errDetail = hErr.error || hErr.message || "Parse error";
-
-    if (baseSourcesMap.has(normF)) {
-      events.push({
-        type: "parse.error_head",
-        entityId: `file:${fPath}`,
-        kind: "file",
-        source: errSource,
-        after: errDetail,
-        error: errDetail,
-        message: `File '${fPath}' parsed in base but failed to parse in head: ${errDetail}`
-      });
-    } else if (baseParseErrorsMap.has(normF)) {
-      events.push({
-        type: "parse.error_unchanged",
-        entityId: `file:${fPath}`,
-        kind: "file",
-        source: errSource,
-        before: baseParseErrorsMap.get(normF)?.error || baseParseErrorsMap.get(normF)?.message,
-        after: errDetail,
-        error: errDetail,
-        message: `File '${fPath}' failed to parse in both base and head: ${errDetail}`
-      });
-    } else {
-      events.push({
-        type: "parse.error_new_file",
-        entityId: `file:${fPath}`,
-        kind: "file",
-        source: errSource,
-        after: errDetail,
-        error: errDetail,
-        message: `New file '${fPath}' failed to parse: ${errDetail}`
-      });
+// P1/P2: Prisma model & field rename detection
+function detectPrismaRenames(layers, headList, events) {
+  const renamed = new Set();
+  const removedModels = [];
+  const addedModels = [];
+  const removedFields = [];
+  const addedFields = [];
+  const repeatedIds = new Set();
+  for (const [index, { base, head }] of layers.entries()) {
+    for (const [id, entity] of base) {
+      if (index > 0 && (entity.kind === "db.model" || entity.kind === "db.field")) repeatedIds.add(id);
+      if (head.has(id)) continue;
+      if (entity.kind === "db.model") removedModels.push(entity);
+      if (entity.kind === "db.field") removedFields.push(entity);
+    }
+    for (const [id, entity] of head) {
+      if (index > 0 && (entity.kind === "db.model" || entity.kind === "db.field")) repeatedIds.add(id);
+      if (base.has(id)) continue;
+      if (entity.kind === "db.model") addedModels.push(entity);
+      if (entity.kind === "db.field") addedFields.push(entity);
     }
   }
 
-  function isFromFileWithParseError(source) {
-    if (!source?.file) return false;
-    if (failedFiles.has(source.file)) return true;
-    const sNorm = source.file.replace(/\\/g, "/");
-    const sDir = sNorm.includes("/") ? sNorm.slice(0, sNorm.lastIndexOf("/")) : ".";
-    for (const ff of failedFiles) {
-      const fNorm = ff.replace(/\\/g, "/");
-      const fDir = fNorm.includes("/") ? fNorm.slice(0, fNorm.lastIndexOf("/")) : ".";
-      if (sDir === fDir) return true;
-    }
-    return false;
+  const isRepeated = entity => repeatedIds.has(entity.id) ||
+    (entity.kind === "db.field" && repeatedIds.has("db.model:" + entity.attrs?.model));
+
+  // A rename's old and new IDs can land in different layers.
+  function findMatch(candidates, entity, matches) {
+    if (repeatedIds.size === 0) return candidates.find(matches);
+    return candidates.find(candidate => entityFile(candidate) === entityFile(entity) && matches(candidate)) ||
+      (!isRepeated(entity) && candidates.find(candidate => !isRepeated(candidate) && matches(candidate)));
   }
 
-  // P1/P2: Prisma model & field rename detection
   const modelRenames = new Map();
-  const renamedModelIds = new Set();
-  const fieldRenames = new Map();
-  const renamedFieldIds = new Set();
-
-  if (!isTruncated) {
-    const baseModels = Array.from(baseEntities.values()).filter(e => e.kind === "db.model");
-    const headModels = Array.from(headEntities.values()).filter(e => e.kind === "db.model");
-    const removedBaseModels = baseModels.filter(bm => !headEntities.has(bm.id));
-    const addedHeadModels = headModels.filter(hm => !baseEntities.has(hm.id));
-
-    for (const hm of addedHeadModels) {
-      if (hm.attrs?.mappedTable) {
-        const bm = removedBaseModels.find(b => (b.attrs?.mappedTable || b.attrs?.tableName || b.name) === hm.attrs.mappedTable);
-        if (bm) {
-          modelRenames.set(bm.name, hm);
-          renamedModelIds.add(hm.id);
-          renamedModelIds.add(bm.id);
-          events.push({
-            type: "db.model_renamed",
-            entityId: hm.id,
-            kind: "db.model",
-            before: bm.name,
-            after: hm.name,
-            source: hm.source,
-            message: `Database model '${bm.name}' was renamed to '${hm.name}'`
-          });
-        }
-      }
-    }
-
-    const baseFields = Array.from(baseEntities.values()).filter(e => e.kind === "db.field");
-    const headFields = Array.from(headEntities.values()).filter(e => e.kind === "db.field");
-    const removedBaseFields = baseFields.filter(bf => !headEntities.has(bf.id));
-    const addedHeadFields = headFields.filter(hf => !baseEntities.has(hf.id));
-
-    for (const hf of addedHeadFields) {
-      if (hf.attrs?.mappedColumn) {
-        let targetBaseModelName = hf.attrs?.model;
-        for (const [oldName, newModel] of modelRenames.entries()) {
-          if (newModel.name === hf.attrs?.model) {
-            targetBaseModelName = oldName;
-            break;
-          }
-        }
-        const bf = removedBaseFields.find(b =>
-          b.attrs?.model === targetBaseModelName &&
-          (b.attrs?.mappedColumn || b.attrs?.columnName || b.attrs?.name) === hf.attrs.mappedColumn
-        );
-        if (bf) {
-          fieldRenames.set(bf.id, hf);
-          renamedFieldIds.add(hf.id);
-          renamedFieldIds.add(bf.id);
-          events.push({
-            type: "db.field_renamed",
-            entityId: hf.id,
-            kind: "db.field",
-            before: `${bf.attrs?.model}.${bf.attrs?.name}`,
-            after: `${hf.attrs?.model}.${hf.attrs?.name}`,
-            source: hf.source,
-            message: `Database field '${bf.attrs?.model}.${bf.attrs?.name}' was renamed to '${hf.attrs?.model}.${hf.attrs?.name}'`
-          });
-        }
-      }
-    }
-
-    // Also suppress removal of fields in a renamed model that kept their column name
-    for (const bf of removedBaseFields) {
-      if (renamedFieldIds.has(bf.id)) continue;
-      if (modelRenames.has(bf.attrs?.model)) {
-        const newModel = modelRenames.get(bf.attrs?.model);
-        const bCol = bf.attrs?.mappedColumn || bf.attrs?.columnName || bf.attrs?.name;
-        const matchingHeadField = headFields.find(h =>
-          h.attrs?.model === newModel.name &&
-          (h.attrs?.mappedColumn || h.attrs?.columnName || h.attrs?.name) === bCol
-        );
-        if (matchingHeadField) {
-          renamedFieldIds.add(bf.id);
-          renamedFieldIds.add(matchingHeadField.id);
-        }
+  for (const hm of addedModels) {
+    if (hm.attrs?.mappedTable) {
+      const bm = findMatch(removedModels, hm, b =>
+        (b.attrs?.mappedTable || b.attrs?.tableName || b.name) === hm.attrs.mappedTable
+      );
+      if (bm) {
+        modelRenames.set(bm, hm);
+        renamed.add(hm);
+        renamed.add(bm);
+        events.push({
+          type: "db.model_renamed",
+          entityId: hm.id,
+          kind: "db.model",
+          before: bm.name,
+          after: hm.name,
+          source: hm.source,
+          message: `Database model '${bm.name}' was renamed to '${hm.name}'`
+        });
       }
     }
   }
 
-  // Track removed model IDs to suppress field_removed for fields of removed models
-  const removedModelNames = new Set();
-  if (!isTruncated) {
-    for (const [id, baseEnt] of baseEntities.entries()) {
-      if (!headEntities.has(id) && baseEnt.kind === "db.model" && !renamedModelIds.has(id)) {
-        removedModelNames.add(baseEnt.name);
+  const renamedBaseModels = [...modelRenames.keys()];
+  const oldModelsByNewModel = new Map([...modelRenames].map(([oldModel, newModel]) => [newModel, oldModel]));
+  const renamedHeadModels = [...oldModelsByNewModel.keys()];
+  for (const hf of addedFields) {
+    if (hf.attrs?.mappedColumn) {
+      const headModel = findMatch(renamedHeadModels, hf, h => h.name === hf.attrs?.model);
+      const oldModel = oldModelsByNewModel.get(headModel);
+      const targetBaseModelName = oldModel?.name ?? hf.attrs?.model;
+      const bf = findMatch(removedFields, hf, b =>
+        b.attrs?.model === targetBaseModelName &&
+        (b.attrs?.mappedColumn || b.attrs?.columnName || b.attrs?.name) === hf.attrs.mappedColumn
+      );
+      if (bf) {
+        renamed.add(hf);
+        renamed.add(bf);
+        events.push({
+          type: "db.field_renamed",
+          entityId: hf.id,
+          kind: "db.field",
+          before: `${bf.attrs?.model}.${bf.attrs?.name}`,
+          after: `${hf.attrs?.model}.${hf.attrs?.name}`,
+          source: hf.source,
+          message: `Database field '${bf.attrs?.model}.${bf.attrs?.name}' was renamed to '${hf.attrs?.model}.${hf.attrs?.name}'`
+        });
       }
     }
   }
 
+  // Fields in a renamed model can keep their column names.
+  const headFields = headList.filter(e => e.kind === "db.field");
+  for (const bf of removedFields) {
+    if (renamed.has(bf)) continue;
+    const oldModel = findMatch(renamedBaseModels, bf, b => b.name === bf.attrs?.model);
+    const newModel = modelRenames.get(oldModel);
+    if (newModel) {
+      const bCol = bf.attrs?.mappedColumn || bf.attrs?.columnName || bf.attrs?.name;
+      const matchingHeadField = findMatch(headFields, newModel, h =>
+        h.attrs?.model === newModel.name &&
+        (h.attrs?.mappedColumn || h.attrs?.columnName || h.attrs?.name) === bCol
+      );
+      if (matchingHeadField) {
+        renamed.add(bf);
+        renamed.add(matchingHeadField);
+      }
+    }
+  }
+
+  const removedModelKeys = new Set(removedModels.filter(e => !renamed.has(e)).map(e => modelKey(e.name, e)));
+  return { renamed, removedModelKeys };
+}
+
+// Match normalized paths so a path parameter rename keeps the same route.
+const routeKey = ent => String(ent.name).replace(/\{[^}]*\}/g, "{}");
+function indexRouteFiles(entities) {
+  const byRoute = new Map();
+  for (const ent of entities) {
+    if (ent.kind !== "api.route") continue;
+    const key = routeKey(ent);
+    if (!byRoute.has(key)) byRoute.set(key, new Set());
+    byRoute.get(key).add(entityFile(ent));
+  }
+  return byRoute;
+}
+
+function diffEntityLayer(baseEntities, headEntities, {
+  events, isTruncated, isFromFileWithParseError, renamed, removedModelKeys,
+  baseModelNames, baseModelsByName, baseModelsByFile, baseRouteFiles, headRouteFiles, headSpecFiles
+}) {
   // 1. Added Entities (only when not truncated)
   if (!isTruncated) {
     for (const [id, headEnt] of headEntities.entries()) {
       if (!baseEntities.has(id)) {
-        if (renamedModelIds.has(id) || renamedFieldIds.has(id)) {
+        if (renamed.has(headEnt)) {
           // Handled by rename events above
           continue;
         }
@@ -473,7 +488,7 @@ export function diffFacts(base = {}, head = {}) {
               after: false,
               new: true,
               source,
-              message: `New ingress '${headEnt.name}' removed TLS configuration`
+              message: `New ingress '${headEnt.name}' has no TLS configuration`
             });
           }
           const hHosts = Array.isArray(hAttrs.hosts) ? hAttrs.hosts : [];
@@ -512,27 +527,27 @@ export function diffFacts(base = {}, head = {}) {
     }
   }
 
-  // T-107b: a Prisma schema split across files still knows every model. A field whose type is a model anywhere in the
-  // base schema is a relation field, not a column, even when the model lives in another .prisma file.
-  const baseModelNames = new Set();
-  const baseModelsByName = new Map();
-  for (const baseEnt of baseEntities.values()) {
-    if (baseEnt.kind === "db.model") {
-      baseModelNames.add(baseEnt.name);
-      baseModelsByName.set(baseEnt.name, baseEnt);
-    }
-  }
-
   // 2. Removed Entities (only when not truncated)
   if (!isTruncated) {
     for (const [id, baseEnt] of baseEntities.entries()) {
-      if (!headEntities.has(id)) {
+      let removed = !headEntities.has(id);
+      if (baseEnt.kind === "api.route") {
+        const key = routeKey(baseEnt);
+        const headFiles = headRouteFiles.get(key);
+        if (headFiles) {
+          const file = normPath(baseEnt.source?.file);
+          // Duplicate route IDs can shift between files as routes disappear.
+          removed = headFiles.size < baseRouteFiles.get(key).size &&
+            headSpecFiles.has(file) && !headFiles.has(file);
+        }
+      }
+      if (removed) {
         if (isFromFileWithParseError(baseEnt.source)) {
           // Base or head side that fails to build -> a parseErrors entry, never "everything removed"
           continue;
         }
         if (baseEnt.kind === "db.model") {
-          if (renamedModelIds.has(baseEnt.id)) continue;
+          if (renamed.has(baseEnt)) continue;
           const dbTable = baseEnt.attrs?.mappedTable || baseEnt.attrs?.tableName || baseEnt.name;
           events.push({
             type: "db.model_removed",
@@ -544,13 +559,14 @@ export function diffFacts(base = {}, head = {}) {
             message: `Database model '${baseEnt.name}' was removed`
           });
         } else if (baseEnt.kind === "db.field") {
-          if (renamedFieldIds.has(baseEnt.id)) continue;
+          if (renamed.has(baseEnt)) continue;
           // T-107 (B): Prisma relation fields have no column; removing one (e.g. `posts Post[]`)
           // removes no data. The scalar FK (`authorId`) is a normal field and is still reported.
           if (baseEnt.attrs?.relation === true) continue;
           if (baseEnt.attrs?.type && baseModelNames.has(baseEnt.attrs.type)) continue;
-          if (!removedModelNames.has(baseEnt.attrs?.model)) {
-            const baseModel = baseModelsByName.get(baseEnt.attrs?.model);
+          const key = modelKey(baseEnt.attrs?.model, baseEnt);
+          if (!removedModelKeys.has(key)) {
+            const baseModel = baseModelsByFile.get(key) || baseModelsByName.get(baseEnt.attrs?.model);
             const dbTable = baseModel?.attrs?.mappedTable || baseModel?.attrs?.tableName || baseEnt.attrs?.model;
             const dbColumn = baseEnt.attrs?.mappedColumn || baseEnt.attrs?.columnName || baseEnt.attrs?.name || baseEnt.name;
             events.push({
@@ -565,12 +581,6 @@ export function diffFacts(base = {}, head = {}) {
             });
           }
         } else if (baseEnt.kind === "api.route") {
-          // T-103: renaming a path parameter ({id} -> {userId}) does not remove the route.
-          const baseRouteKey = String(baseEnt.name).replace(/\{[^}]*\}/g, "{}");
-          const sameRouteInHead = [...headEntities.values()].some(
-            h => h && h.kind === "api.route" && String(h.name).replace(/\{[^}]*\}/g, "{}") === baseRouteKey
-          );
-          if (sameRouteInHead) continue;
           events.push({
             type: "api.route_removed",
             entityId: baseEnt.id,
@@ -860,9 +870,11 @@ export function diffFacts(base = {}, head = {}) {
         });
       }
 
-      // k8s.run_as_root (runAsNonRoot false or runAsUser 0 newly set)
+      // k8s.run_as_root (runAsNonRoot false or runAsUser 0 newly set, or was non-root and is no longer)
+      const wasNonRoot = runAsRootState(bAttrs) === null;
       const headRoot = runAsRootState(hAttrs);
       const runAsRootNewlySet = headRoot && (
+        wasNonRoot ||
         (bAttrs.runAsNonRoot === true && hAttrs.runAsNonRoot === false) ||
         (bAttrs.runAsUser !== 0 && hAttrs.runAsUser === 0));
       if (runAsRootNewlySet) {
@@ -871,7 +883,7 @@ export function diffFacts(base = {}, head = {}) {
           type: "k8s.run_as_root",
           entityId: id,
           kind: "k8s.container",
-          before: bAttrs.runAsUser === 0 ? "root" : (bAttrs.runAsNonRoot ? "non-root" : "default"),
+          before: bAttrs.runAsUser === 0 ? "root" : (wasNonRoot ? "non-root" : "default"),
           after: headRoot.after,
           source,
           message: `Container '${headEnt.name}' in workload '${hAttrs.workload}' ${text}`
@@ -1030,7 +1042,108 @@ export function diffFacts(base = {}, head = {}) {
       }
     }
   }
+}
 
+export function diffFacts(base = {}, head = {}) {
+  const isTruncated = Boolean(base?.truncated || head?.truncated);
+  const events = [];
+
+  const baseList = base?.entities || [];
+  const headList = head?.entities || [];
+  const baseEntities = new Map(baseList.map(e => [e.id, e]));
+  const headEntities = new Map(headList.map(e => [e.id, e]));
+
+  // Collect parse errors from base or head
+  const allParseErrors = [...(base?.parseErrors || []), ...(head?.parseErrors || [])];
+  const failedFiles = new Set(allParseErrors.map(e => e.file || e.path).filter(Boolean));
+
+  const baseParseErrors = base?.parseErrors || [];
+  const headParseErrors = head?.parseErrors || [];
+  const baseSources = base?.sources || [];
+
+  const baseSourcesMap = new Map(baseSources.map(s => [normPath(s.path), s]));
+  const baseParseErrorsMap = new Map(baseParseErrors.map(e => [normPath(e.file || e.path), e]));
+
+  for (const hErr of headParseErrors) {
+    const fPath = hErr.file || hErr.path;
+    const normF = normPath(fPath);
+    const errSource = { file: fPath, line: hErr.line || 1 };
+    const errDetail = hErr.error || hErr.message || "Parse error";
+
+    if (baseParseErrorsMap.has(normF)) {
+      events.push({
+        type: "parse.error_unchanged",
+        entityId: `file:${fPath}`,
+        kind: "file",
+        source: errSource,
+        before: baseParseErrorsMap.get(normF)?.error || baseParseErrorsMap.get(normF)?.message,
+        after: errDetail,
+        error: errDetail,
+        message: `File '${fPath}' failed to parse in both base and head: ${errDetail}`
+      });
+    } else if (baseSourcesMap.has(normF)) {
+      events.push({
+        type: "parse.error_head",
+        entityId: `file:${fPath}`,
+        kind: "file",
+        source: errSource,
+        after: errDetail,
+        error: errDetail,
+        message: `File '${fPath}' parsed in base but failed to parse in head: ${errDetail}`
+      });
+    } else {
+      events.push({
+        type: "parse.error_new_file",
+        entityId: `file:${fPath}`,
+        kind: "file",
+        source: errSource,
+        after: errDetail,
+        error: errDetail,
+        message: `New file '${fPath}' failed to parse: ${errDetail}`
+      });
+    }
+  }
+
+  function isFromFileWithParseError(source) {
+    if (!source?.file) return false;
+    if (failedFiles.has(source.file)) return true;
+    const sNorm = source.file.replace(/\\/g, "/");
+    const sDir = sNorm.includes("/") ? sNorm.slice(0, sNorm.lastIndexOf("/")) : ".";
+    for (const ff of failedFiles) {
+      const fNorm = ff.replace(/\\/g, "/");
+      const fDir = fNorm.includes("/") ? fNorm.slice(0, fNorm.lastIndexOf("/")) : ".";
+      if (sDir === fDir) return true;
+    }
+    return false;
+  }
+
+  const layers = entityLayers(baseList, headList, baseEntities, headEntities);
+  const { renamed, removedModelKeys } = isTruncated
+    ? { renamed: new Set(), removedModelKeys: new Set() }
+    : detectPrismaRenames(layers, headList, events);
+
+  // Model types and route paths can be declared in other files or layers.
+  const baseModelNames = new Set();
+  const baseModelsByName = new Map();
+  const baseModelsByFile = new Map();
+  for (const baseEnt of baseList) {
+    if (baseEnt.kind === "db.model") {
+      baseModelNames.add(baseEnt.name);
+      baseModelsByName.set(baseEnt.name, baseEnt);
+      baseModelsByFile.set(modelKey(baseEnt.name, baseEnt), baseEnt);
+    }
+  }
+
+  const baseRouteFiles = indexRouteFiles(baseList);
+  const headRouteFiles = indexRouteFiles(headList);
+  const headSpecFiles = new Set((head?.sources || []).filter(s => s.kind === "API").map(s => normPath(s.path)));
+
+  for (const { base: baseLayer, head: headLayer } of layers) {
+    diffEntityLayer(baseLayer, headLayer, {
+      events, isTruncated, isFromFileWithParseError, renamed, removedModelKeys,
+      baseModelNames, baseModelsByName, baseModelsByFile, baseRouteFiles, headRouteFiles, headSpecFiles
+    });
+  }
 
   // 4. Relations: service.dependency_added & service.dependency_removed
   const baseDepsByService = new Map();

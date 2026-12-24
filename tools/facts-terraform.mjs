@@ -76,6 +76,7 @@ function capValue(val) {
 function checkPublicIngress(resType, rawBefore, rawAfter) {
   const b = rawBefore || {};
   const a = rawAfter || {};
+  const isAzureDeny = rule => String(rule?.access).toLowerCase() === "deny";
 
   // 1. aws_security_group
   if (resType === "aws_security_group") {
@@ -111,6 +112,9 @@ function checkPublicIngress(resType, rawBefore, rawAfter) {
   if (resType === "google_compute_firewall") {
     const isIngress = (val) => !val?.direction || String(val.direction).toUpperCase() === "INGRESS";
     const hasPublic = (val) => {
+      const hasDeny = Array.isArray(val?.deny) && val.deny.length > 0;
+      const hasAllow = Array.isArray(val?.allow) && val.allow.length > 0;
+      if (hasDeny && !hasAllow) return false;
       const sr = Array.isArray(val?.source_ranges) ? val.source_ranges : [];
       return sr.includes("0.0.0.0/0") || sr.includes("::/0");
     };
@@ -121,6 +125,7 @@ function checkPublicIngress(resType, rawBefore, rawAfter) {
   if (resType === "azurerm_network_security_rule") {
     const isIngress = (val) => !val?.direction || String(val.direction).toLowerCase() === "inbound";
     const hasPublic = (val) => {
+      if (isAzureDeny(val)) return false;
       const prefixes = [
         ...(Array.isArray(val?.source_address_prefixes) ? val.source_address_prefixes : []),
         val?.source_address_prefix
@@ -137,6 +142,7 @@ function checkPublicIngress(resType, rawBefore, rawAfter) {
     const hasPublic = (val) => {
       const rules = Array.isArray(val?.security_rule) ? val.security_rule : [];
       return rules.some(r => {
+        if (isAzureDeny(r)) return false;
         const isIngress = !r?.direction || String(r.direction).toLowerCase() === "inbound";
         const prefixes = [
           ...(Array.isArray(r?.source_address_prefixes) ? r.source_address_prefixes : []),
@@ -154,7 +160,7 @@ function checkPublicIngress(resType, rawBefore, rawAfter) {
   return false;
 }
 
-function checkBucketPublic(resType, actions, rawBefore, rawAfter) {
+function checkBucketPublic(resType, actions, rawBefore, rawAfter, unknown) {
   const b = rawBefore || {};
   const a = rawAfter || {};
   const isDelete = actions.includes("delete") && !actions.includes("create");
@@ -179,6 +185,22 @@ function checkBucketPublic(resType, actions, rawBefore, rawAfter) {
     const hasPublicMember = (val) => {
       if (val?.member === "allUsers" || val?.member === "allAuthenticatedUsers") return true;
       if (Array.isArray(val?.members) && (val.members.includes("allUsers") || val.members.includes("allAuthenticatedUsers"))) return true;
+      if (resType === "google_storage_bucket_iam_policy" && !isUnknown(unknown, "policy_data")) {
+        const raw = val?.policy_data;
+        let policy = raw;
+        if (typeof raw === "string") {
+          try {
+            policy = JSON.parse(raw);
+          } catch {
+            return false;
+          }
+        }
+        if (policy && typeof policy === "object" && Array.isArray(policy.bindings) &&
+            policy.bindings.some(b => Array.isArray(b?.members) &&
+              (b.members.includes("allUsers") || b.members.includes("allAuthenticatedUsers")))) {
+          return true;
+        }
+      }
       return false;
     };
     if (hasPublicMember(a) && !hasPublicMember(b)) return true;
@@ -407,7 +429,7 @@ export function parseTerraformPlanFacts(filePath, content, getStableId, entities
     }
 
     // 3. tf.bucket_public
-    if (checkBucketPublic(resType, actions, rawBefore, rawAfter)) {
+    if (checkBucketPublic(resType, actions, rawBefore, rawAfter, change.after_unknown)) {
       fileEvents.push({
         type: "tf.bucket_public",
         entityId: resourceId,

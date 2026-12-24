@@ -214,6 +214,9 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
         const rawContainers = Array.isArray(podSpec.containers) ? podSpec.containers : [];
         const rawInitContainers = Array.isArray(podSpec.initContainers) ? podSpec.initContainers : [];
         const allContainers = [...rawContainers, ...rawInitContainers];
+        const hasExplicitHostPathMount = allContainers.some(c =>
+          Array.isArray(c?.volumeMounts) && c.volumeMounts.some(vm => hostPathMap.has(vm?.name))
+        );
 
         for (const c of allContainers) {
           if (!c || typeof c !== "object") continue;
@@ -258,7 +261,7 @@ export function parseK8sFacts(filePath, content, getStableId, entities, relation
                 if (!hostPathMounts.includes(hp)) hostPathMounts.push(hp);
               }
             }
-          } else if (podHostPaths.length > 0) {
+          } else if (podHostPaths.length > 0 && !hasExplicitHostPathMount) {
             for (const hp of podHostPaths) {
               if (!hostPathMounts.includes(hp)) hostPathMounts.push(hp);
             }

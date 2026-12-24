@@ -58,6 +58,26 @@ export function splitSqlStatements(content = "") {
       continue;
     }
 
+    // 2b. MySQL line comment (# ...), but not when it is a PostgreSQL operator inside a statement
+    if (ch === "#") {
+      const noStatementYet = buf.trim().length === 0;
+      const prev = i === 0 ? "\n" : content[i - 1];
+      const nextCh = content[i + 1];
+      const atLineStartOrSpace = i === 0 || /\s/.test(prev);
+      const followedBySpace = nextCh !== undefined && /\s/.test(nextCh);
+      const eol = content.indexOf("\n", i + 1);
+      const restOfLine = eol === -1 ? content.slice(i + 1) : content.slice(i + 1, eol);
+      const startsComment = noStatementYet || (atLineStartOrSpace && followedBySpace && !restOfLine.includes(";"));
+      if (startsComment) {
+        if (eol === -1) {
+          break;
+        }
+        line++;
+        i = eol + 1;
+        continue;
+      }
+    }
+
     // 3. Dollar quoting ($tag$...$tag$ or $$...$$)
     if (ch === "$") {
       const tagMatch = content.slice(i).match(/^\$([A-Za-z0-9_]*)\$/);
@@ -537,6 +557,66 @@ export function stripDbmateDownSections(content = "", filePath = "") {
   return resultLines.join("\n");
 }
 
+// T-192 (B): a statement fills a table when it mentions the table and reads/writes rows.
+function sqlFillsTable(text, tableName) {
+  const unquoted = String(text || "").replace(/["`]/g, "");
+  const escaped = tableName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const boundary = "[^A-Za-z0-9_$]";
+  const mentions = new RegExp(`(?:^|${boundary})${escaped}(?:$|${boundary})`, "i").test(unquoted);
+  return mentions && (/\b(?:INSERT|SELECT|COPY|MERGE)\b/i.test(unquoted) || /\bREPLACE\s+INTO\b/i.test(unquoted));
+}
+
+// T-192 (C): masks string literals and quoted identifiers, keeping offsets and newlines.
+function maskSqlLiterals(text) {
+  const chars = text.split("");
+  const len = text.length;
+  let i = 0;
+  while (i < len) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      chars[i] = " ";
+      i++;
+      while (i < len) {
+        if (text[i] === quote) {
+          if (text[i + 1] === quote) {
+            chars[i] = " ";
+            chars[i + 1] = " ";
+            i += 2;
+            continue;
+          }
+          if (text[i - 1] === "\\") {
+            chars[i] = " ";
+            i++;
+            continue;
+          }
+          chars[i] = " ";
+          i++;
+          break;
+        }
+        if (text[i] !== "\n") chars[i] = " ";
+        i++;
+      }
+      continue;
+    }
+    if (ch === "$") {
+      const m = text.slice(i).match(/^\$([A-Za-z0-9_]*)\$/);
+      if (m) {
+        const close = text.indexOf(m[0], i + m[0].length);
+        if (close !== -1) {
+          for (let k = i; k < close + m[0].length; k++) {
+            if (text[k] !== "\n") chars[k] = " ";
+          }
+          i = close + m[0].length;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+  return chars.join("");
+}
+
 // T-107 (E): view names created during a replay. parseSqlFacts runs once per file with the same
 // shared `entities` array, so key this registry on that array to keep view names across files in
 // one replay without adding views to the facts.
@@ -566,18 +646,20 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
   // Pre-scan the file for the names each statement renames a table TO, so a DROP TABLE x
   // followed later in this file by a rename TO x is not reported as a destructive drop.
   const renameToByStmtIndex = statements.map(stmt => {
-    const names = [];
+    const renames = [];
     const stmtText = String(stmt.text || "");
     const alterRename = stmtText.match(/^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?([^\s,(]+)\s+RENAME\s+TO\s+([^\s;(]+)/i);
-    if (alterRename) names.push(cleanIdentifier(alterRename[2]).toLowerCase());
+    if (alterRename) {
+      renames.push({ from: cleanIdentifier(alterRename[1]).toLowerCase(), to: cleanIdentifier(alterRename[2]).toLowerCase() });
+    }
     const directRename = stmtText.match(/^\s*RENAME\s+TABLE\s+([\s\S]+)$/i);
     if (directRename) {
       for (const pair of splitByComma(directRename[1])) {
         const m = pair.match(/([^\s]+)\s+TO\s+([^\s;]+)/i);
-        if (m) names.push(cleanIdentifier(m[2]).toLowerCase());
+        if (m) renames.push({ from: cleanIdentifier(m[1]).toLowerCase(), to: cleanIdentifier(m[2]).toLowerCase() });
       }
     }
-    return names;
+    return renames;
   });
   let stmtIndex = -1;
 
@@ -659,7 +741,11 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
         tempTablesInThisFile.add(tableName.toLowerCase());
         continue;
       }
-      createdInThisFile.add(tableName.toLowerCase());
+      const hasIfNotExists = /\bIF\s+NOT\s+EXISTS\b/i.test(createTableMatch[0]);
+      // T-192 (A): IF NOT EXISTS on a table the replay already holds is a no-op, not a creation.
+      if (!(hasIfNotExists && !createdInThisFile.has(tableName.toLowerCase()) && findTableEntity(tableName))) {
+        createdInThisFile.add(tableName.toLowerCase());
+      }
 
       const openIdx = text.indexOf("(", createTableMatch.index + createTableMatch[0].length - 1);
       let depth = 0;
@@ -778,9 +864,16 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
 
         // T-103: a later rename of another table TO this name in the same file is the SQLite
         // table-rebuild idiom; the replayed result is the new table under the old name.
-        const rebuildRenameLater = renameToByStmtIndex.some(
-          (names, idx) => idx > stmtIndex && names.includes(tLower)
-        );
+        // T-192 (B): not when that table was created empty in this file and never filled first.
+        const rebuildRenameLater = renameToByStmtIndex.some((renames, idx) => {
+          if (idx <= stmtIndex) return false;
+          return renames.some(ren => {
+            if (ren.to !== tLower) return false;
+            if (!createdInThisFile.has(ren.from)) return true;
+            const filledBeforeDrop = statements.slice(0, stmtIndex).some(s => sqlFillsTable(s.text, ren.from));
+            return filledBeforeDrop;
+          });
+        });
 
         // FP3: a table created and dropped in the same migration produces no drop finding
         if (!createdInThisFile.has(tLower) && !tempTablesInThisFile.has(tLower) && !views.has(tLower) && !rebuildRenameLater) {
@@ -874,6 +967,60 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
             message: `All rows of table '${tableName}' are deleted (DELETE without WHERE)`
           });
         }
+      }
+      continue;
+    }
+
+    // T-192 (C): DELETE inside a WITH statement (CTE or main statement).
+    if (/^\s*WITH\b/i.test(text)) {
+      const masked = maskSqlLiterals(text);
+      const deleteRe = /\bDELETE\s+FROM\b/gi;
+      let delMatch;
+      while ((delMatch = deleteRe.exec(masked)) !== null) {
+        const delIdx = delMatch.index;
+        let ownDepth = 0;
+        for (let k = 0; k < delIdx; k++) {
+          if (masked[k] === "(") ownDepth++;
+          else if (masked[k] === ")") ownDepth--;
+        }
+        // DELETE's text runs to the closing parenthesis that encloses it, or to the statement end.
+        let end = masked.length;
+        let depth = ownDepth;
+        for (let k = delIdx; k < masked.length; k++) {
+          if (masked[k] === "(") depth++;
+          else if (masked[k] === ")") {
+            depth--;
+            if (depth < ownDepth) {
+              end = k;
+              break;
+            }
+          }
+        }
+        const seg = masked.slice(delIdx, end);
+        let rel = 0;
+        let hasWhere = false;
+        for (let k = 0; k < seg.length; k++) {
+          if (seg[k] === "(") rel++;
+          else if (seg[k] === ")") rel--;
+          if (rel === 0 && (k === 0 || !/[A-Za-z0-9_$]/.test(seg[k - 1])) && /^WHERE\b/i.test(seg.slice(k, k + 5))) {
+            hasWhere = true;
+            break;
+          }
+        }
+        if (hasWhere) continue;
+        const headMatch = text.slice(delIdx).match(/^DELETE\s+FROM\s+(?:ONLY\s+)?("[^"]+"|`[^`]+`|[^\s;(]+)/i);
+        if (!headMatch) continue;
+        const tableName = cleanIdentifier(headMatch[1]);
+        if (!tableName) continue;
+        const lineOffset = (text.slice(0, delIdx).match(/\n/g) || []).length;
+        fileEvents.push({
+          type: "sql.delete_all",
+          entityId: `db.table:${tableName}`,
+          kind: "db.table",
+          before: tableName,
+          source: { file: filePath, line: line + lineOffset },
+          message: `All rows of table '${tableName}' are deleted (DELETE without WHERE)`
+        });
       }
       continue;
     }
@@ -1488,10 +1635,21 @@ export function diffSqlFacts(base = {}, head = {}, events = [], isTruncated = fa
   if (!isTruncated) {
     const baseEntities = new Map((base.entities || []).map(e => [e.id, e]));
     const headEntities = new Map((head.entities || []).map(e => [e.id, e]));
+    const renamedColumnBefore = new Set(
+      events
+        .filter(e => e.type === "sql.rename" && e.kind === "db.column" && typeof e.before === "string")
+        .map(e => e.before.toLowerCase())
+    );
 
     // Check removed db.column entities
     for (const [id, baseEnt] of baseEntities.entries()) {
       if (baseEnt.kind === "db.column" && !headEntities.has(id)) {
+        const baseColumnKey = `${baseEnt.attrs?.table}.${baseEnt.attrs?.name}`.toLowerCase();
+        if (renamedColumnBefore.has(baseColumnKey)) {
+          const genericIdx = events.findIndex(e => e.type === "entity.removed" && e.entityId === id);
+          if (genericIdx !== -1) events.splice(genericIdx, 1);
+          continue;
+        }
         const tableId = `db.table:${baseEnt.attrs?.table}`;
         // If table was also removed, entity.removed(db.table) was already emitted; suppress column removed
         if (headEntities.has(tableId)) {

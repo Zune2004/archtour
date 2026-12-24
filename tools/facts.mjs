@@ -302,7 +302,12 @@ function parseComposePorts(rawPorts) {
         protocol = str.slice(slashIdx + 1).toLowerCase() || "tcp";
         str = str.slice(0, slashIdx);
       }
-      const parts = splitOutsideCurly(str, ":");
+      const ipv6Host = str.match(/^\[([^:\]]*:[^\]]*)\]\s*:/);
+      const parts = splitOutsideCurly(ipv6Host ? str.slice(ipv6Host[0].length) : str, ":");
+      if (ipv6Host) {
+        if (parts.length !== 2) continue;
+        parts.unshift(ipv6Host[1]);
+      }
       if (parts.length === 1) {
         ports.push({
           host: null,
@@ -584,6 +589,32 @@ function parseComposeFacts(filePath, content, getStableId, entities, relations, 
   }
 }
 
+function resolveOpenApiRef(doc, node) {
+  const visited = new Set();
+  while (node && typeof node === "object" && Object.hasOwn(node, "$ref")) {
+    const ref = node.$ref;
+    if (typeof ref !== "string" || !ref.startsWith("#/") || visited.has(node)) return undefined;
+    visited.add(node);
+
+    let pointer;
+    try {
+      pointer = decodeURIComponent(ref.slice(2));
+    } catch {
+      return undefined;
+    }
+
+    node = doc;
+    for (const segment of pointer.split("/")) {
+      const key = segment.replace(/~1/g, "/").replace(/~0/g, "~");
+      if (key === "__proto__" || !node || typeof node !== "object" || !Object.hasOwn(node, key)) {
+        return undefined;
+      }
+      node = node[key];
+    }
+  }
+  return node;
+}
+
 function parseOpenApiFacts(filePath, content, getStableId, entities, relations, errors, parseErrors) {
   let doc;
   try {
@@ -614,7 +645,9 @@ function parseOpenApiFacts(filePath, content, getStableId, entities, relations, 
     return true;
   }
 
-  const globalSecurity = Array.isArray(doc.security) && doc.security.length > 0;
+  const hasSecurity = (list) => Array.isArray(list) && list.length > 0 &&
+    !list.some(req => req && typeof req === "object" && !Array.isArray(req) && Object.keys(req).length === 0);
+  const globalSecurity = hasSecurity(doc.security);
   const lines = typeof content === "string" ? content.split(/\r?\n/) : [];
 
   for (const [pathStr, rawPathItem] of Object.entries(doc.paths)) {
@@ -623,7 +656,7 @@ function parseOpenApiFacts(filePath, content, getStableId, entities, relations, 
 
     for (const [rawMethod, rawOp] of Object.entries(pathItem)) {
       const methodLower = rawMethod.toLowerCase();
-      if (!["get", "post", "put", "delete", "patch", "options", "head"].includes(methodLower)) {
+      if (!["get", "post", "put", "delete", "patch", "options", "head", "trace"].includes(methodLower)) {
         continue;
       }
       const method = rawMethod.toUpperCase();
@@ -645,7 +678,7 @@ function parseOpenApiFacts(filePath, content, getStableId, entities, relations, 
 
       // requiredParams
       const opParams = Array.isArray(op.parameters) ? op.parameters : [];
-      const allParams = [...pathParams, ...opParams];
+      const allParams = [...pathParams, ...opParams].map(p => resolveOpenApiRef(doc, p));
       const requiredParams = [];
       for (const p of allParams) {
         if (p && typeof p === "object" && p.name) {
@@ -657,33 +690,33 @@ function parseOpenApiFacts(filePath, content, getStableId, entities, relations, 
       }
 
       // requestRequired (top-level required body properties)
-      const requestRequired = [];
-      if (op.requestBody && typeof op.requestBody === "object") {
-        const contentMap = op.requestBody.content || {};
-        for (const mediaTypeObj of Object.values(contentMap)) {
-          const schema = mediaTypeObj?.schema;
-          if (schema && Array.isArray(schema.required)) {
-            for (const prop of schema.required) {
-              const propStr = String(prop);
-              if (!requestRequired.includes(propStr)) requestRequired.push(propStr);
-            }
-          }
-        }
-      }
+      const requestBody = resolveOpenApiRef(doc, op.requestBody);
+      const schemas = Object.values(requestBody?.content || {}).map(media => media?.schema);
       // Also check Swagger 2.0 body parameters
       for (const p of allParams) {
-        if (p && p.in === "body" && p.schema && Array.isArray(p.schema.required)) {
-          for (const prop of p.schema.required) {
-            const propStr = String(prop);
-            if (!requestRequired.includes(propStr)) requestRequired.push(propStr);
-          }
+        if (p?.in === "body") schemas.push(p.schema);
+      }
+
+      const requestRequired = new Set();
+      const visitedSchemas = new Set();
+      const pendingSchemas = schemas.reverse();
+      while (pendingSchemas.length > 0) {
+        const schema = resolveOpenApiRef(doc, pendingSchemas.pop());
+        if (!schema || typeof schema !== "object" || visitedSchemas.has(schema)) continue;
+        visitedSchemas.add(schema);
+
+        if (Array.isArray(schema.required)) {
+          for (const prop of schema.required) requestRequired.add(String(prop));
+        }
+        if (Array.isArray(schema.allOf)) {
+          for (let i = schema.allOf.length - 1; i >= 0; i--) pendingSchemas.push(schema.allOf[i]);
         }
       }
 
       // security
       let security = globalSecurity;
       if (Array.isArray(op.security)) {
-        security = op.security.length > 0;
+        security = hasSecurity(op.security);
       } else if (op.security && typeof op.security === "object") {
         security = Object.keys(op.security).length > 0;
       }
@@ -706,7 +739,7 @@ function parseOpenApiFacts(filePath, content, getStableId, entities, relations, 
           operationId,
           tags,
           requiredParams,
-          requestRequired,
+          requestRequired: [...requestRequired],
           security
         }
       });

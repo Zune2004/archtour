@@ -122,7 +122,7 @@ The built-in `archtour:recommended` pack provides day-one value across Docker Co
 | `no-k8s-privilege-escalation` | `k8s.privilege_escalation_allowed` | `warn` | `true` | Allowing privilege escalation in Kubernetes containers should be avoided. |
 | `no-k8s-capability-added` | `k8s.capability_added` | `warn` | `true` | Adding Linux capabilities to Kubernetes containers should be reviewed. |
 | `no-k8s-service-exposed` | `k8s.service_exposed` | `soft` | `true` | Exposing Kubernetes services via LoadBalancer or NodePort requires review. |
-| `no-k8s-ingress-tls-removed` | `k8s.ingress_tls_removed` | `hard` | `false` | Removing TLS configuration from Kubernetes Ingress is not allowed. |
+| `no-k8s-ingress-tls-removed` | `k8s.ingress_tls_removed` | `hard` | `false` | Removing TLS configuration from Kubernetes Ingress is not allowed (also covers a new Ingress without TLS). |
 | `k8s-ingress-host-added` | `k8s.ingress_host_added` | `advisory` | `true` | New host added to Kubernetes Ingress. |
 | `no-k8s-external-registry` | `k8s.registry_changed` | `warn` | `true` | Container registry changed in Kubernetes workload. |
 | `no-k8s-limits-removed` | `k8s.limits_removed` | `warn` | `true` | Resource limits were removed from a Kubernetes container. |
@@ -558,7 +558,7 @@ Archtour Guardrails supports scanning multi-document Kubernetes YAML manifests (
 | `no-k8s-privilege-escalation` | `k8s.privilege_escalation_allowed` | `warn` | `true` | Allowing privilege escalation in Kubernetes containers should be avoided. |
 | `no-k8s-capability-added` | `k8s.capability_added` | `warn` | `true` | Adding Linux capabilities to Kubernetes containers should be reviewed. |
 | `no-k8s-service-exposed` | `k8s.service_exposed` | `soft` | `true` | Exposing Kubernetes services via LoadBalancer or NodePort requires review. |
-| `no-k8s-ingress-tls-removed` | `k8s.ingress_tls_removed` | `hard` | `false` | Removing TLS configuration from Kubernetes Ingress is not allowed. |
+| `no-k8s-ingress-tls-removed` | `k8s.ingress_tls_removed` | `hard` | `false` | Removing TLS configuration from Kubernetes Ingress is not allowed (also covers a new Ingress without TLS). |
 | `k8s-ingress-host-added` | `k8s.ingress_host_added` | `advisory` | `true` | New host added to Kubernetes Ingress. |
 | `no-k8s-external-registry` | `k8s.registry_changed` | `warn` | `true` | Container registry changed to an external or untrusted registry. |
 | `no-k8s-limits-removed` | `k8s.limits_removed` | `warn` | `true` | Resource limits were removed from a Kubernetes container. |
