@@ -24,7 +24,9 @@ Needs Node.js 22.12 or newer.
 service before and after a risky change:
 
 ```bash
-git clone https://github.com/Zune2004/archtour && cd archtour && npm ci
+git clone https://github.com/Zune2004/archtour
+cd archtour
+npm ci
 node tools/cli.mjs check examples/demo-repo/base examples/demo-repo/base   # no change: passes, exit code 0
 node tools/cli.mjs check examples/demo-repo/base examples/demo-repo/head   # dropped column, removed route: blocked, exit code 2
 ```
@@ -51,7 +53,7 @@ npx archtour audit-history . --max-commits 200
 > [!NOTE]
 > Run `audit-history` on a **full** git clone (shallow clones blame all existing debt on the oldest commit in the shallow boundary).
 
-To audit changes to the Archtour policy itself (exceptions, rules, baseline, extends) and PR overrides, use `archtour policy-log`; see [GUARDRAILS 12](https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#12-policy-change-log-archtour-policy-log).
+To audit changes to the Archtour policy itself (exceptions, rules, baseline, extends) and PR overrides, use `npx archtour policy-log` (from the clone: `node tools/cli.mjs policy-log /path/to/your/repo`); see [GUARDRAILS 12](https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#12-policy-change-log-archtour-policy-log).
 
 On a clean branch or a branch with no risky changes, Archtour prints a pass:
 
