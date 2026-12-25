@@ -1599,6 +1599,18 @@ function getMigrationVersionPrefix(filePath) {
 }
 
 /**
+ * A `LATEST.sql` beside the steps shows the present full schema for new installs, so changing it rewrites no history.
+ * A folder with a digit below the migrations folder is a step (`2024_x/latest.sql`), so the file stays a step there.
+ * `schema.sql` is not included: many projects run that file itself as their only migration.
+ */
+function isSchemaSnapshot(filePath) {
+  const parts = filePath.toLowerCase().split("/");
+  if (parts.pop() !== "latest.sql") return false;
+  const root = parts.findLastIndex((s) => /^(migrations?|migrate|flyway|drizzle)$/.test(s));
+  return !parts.slice(root + 1).some((s) => /\d/.test(s));
+}
+
+/**
  * Diffs facts between base and head states for SQL migrations:
  * - Emits sql.migration_edited for modified migrations in head
  * - Emits sql.migration_edited for deleted or renamed migrations in head (history rewrite)
@@ -1724,7 +1736,7 @@ export function diffSqlFacts(base = {}, head = {}, events = [], isTruncated = fa
 
   // 2. Emits sql.migration_edited for deleted applied migrations
   for (const bSrc of missingInHead) {
-    if (!pairedBasePaths.has(bSrc.path)) {
+    if (!pairedBasePaths.has(bSrc.path) && !isSchemaSnapshot(bSrc.path)) {
       events.push({
         type: "sql.migration_edited",
         entityId: `sql.migration:${bSrc.path}`,
@@ -1745,7 +1757,7 @@ export function diffSqlFacts(base = {}, head = {}, events = [], isTruncated = fa
       if (normalizeMigrationContent(baseSrc.content) !== normalizeMigrationContent(headSrc.content)) {
         const fname = path.split("/").pop();
         const isRepeatable = /^r__.*\.sql$/i.test(fname);
-        if (!isRepeatable) {
+        if (!isRepeatable && !isSchemaSnapshot(path)) {
           events.push({
             type: "sql.migration_edited",
             entityId: `sql.migration:${path}`,

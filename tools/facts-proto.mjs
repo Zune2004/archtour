@@ -103,6 +103,7 @@ function tokenizeProto(content) {
       if (" \t\r\n{}[];,=()<>\"'/".includes(c)) break;
       pos++;
     }
+    if (pos === start) pos++; // a lone "/" starts no comment and no word: step over it, or this loop never ends
     const val = content.slice(start, pos);
     tokens.push({ type: "ident", value: val, line });
   }

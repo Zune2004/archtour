@@ -39,7 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Terraform: public members in `google_storage_bucket_iam_policy` are found.
 - Kubernetes: dropping a non-root `runAsUser` is reported as `no-k8s-run-as-root`.
 
+- Protobuf: a lone `/` in a `.proto` file (for example `/tmp` in a `#` comment) no longer hangs the check until it runs out of memory.
+
 ### Fixed: harmless changes that were blocked
+- SQL: a `LATEST.sql` that shows the present schema beside the migration steps is no longer read as an edited step.
 - CI pipelines and framework configuration files with a `services:` or `swagger:` key are no longer read as Compose or OpenAPI.
 - SQL: `down.sql` next to `up.sql` is a rollback file and is not judged.
 - GraphQL: schemas with undeclared directives or scalars (Apollo Federation `@key`, `@link`, `@auth`, `DateTime`) or a bare
