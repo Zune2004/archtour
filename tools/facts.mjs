@@ -673,16 +673,25 @@ function parseOpenApiFacts(filePath, content, getStableId, entities, relations, 
         }
       }
 
-      // requiredParams
+      // requiredParams: identify each parameter by location and name; operation-level parameters
+      // override path-level parameters with the same location and name.
       const opParams = Array.isArray(op.parameters) ? op.parameters : [];
       const allParams = [...pathParams, ...opParams].map(p => resolveOpenApiRef(doc, p));
-      const requiredParams = [];
+      const paramsByKey = new Map();
       for (const p of allParams) {
         if (p && typeof p === "object" && p.name) {
-          if (p.required === true || p.in === "path") {
-            const pName = String(p.name);
-            if (!requiredParams.includes(pName)) requiredParams.push(pName);
-          }
+          const pName = String(p.name);
+          const location = typeof p.in === "string" ? p.in : "";
+          paramsByKey.set(`${location}\u0000${pName}`, { name: pName, in: location, required: p.required === true || location === "path" });
+        }
+      }
+      const requiredParams = [];
+      const requiredParamKeys = [];
+      for (const p of paramsByKey.values()) {
+        if (p.required) {
+          if (!requiredParams.includes(p.name)) requiredParams.push(p.name);
+          const key = `${p.in || "unknown"}:${p.name}`;
+          if (!requiredParamKeys.includes(key)) requiredParamKeys.push(key);
         }
       }
 
@@ -736,6 +745,7 @@ function parseOpenApiFacts(filePath, content, getStableId, entities, relations, 
           operationId,
           tags,
           requiredParams,
+          requiredParamKeys,
           requestRequired: [...requestRequired],
           security
         }

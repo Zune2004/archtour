@@ -617,6 +617,148 @@ function maskSqlLiterals(text) {
   return chars.join("");
 }
 
+const SQL_IDENT = "(?:\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`|\\[[^\\]]+\\]|[A-Za-z_][A-Za-z0-9_$]*)";
+const SQL_IS_NULL_ATOM = new RegExp(`^(?:(${SQL_IDENT})\\s*\\.\\s*)?(${SQL_IDENT})\\s+IS\\s+NULL$`, "i");
+
+function sqlKeywordAt(text, i, word) {
+  if (text.slice(i, i + word.length).toLowerCase() !== word.toLowerCase()) return false;
+  const prev = i === 0 ? "" : text[i - 1];
+  const next = text[i + word.length] || "";
+  return !/[A-Za-z0-9_$]/.test(prev) && !/[A-Za-z0-9_$]/.test(next);
+}
+
+// Finds a keyword at parenthesis depth 0. `masked` has string literals and quoted identifiers blanked.
+function findTopLevelKeyword(masked, word, fromIndex = 0) {
+  let depth = 0;
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (depth === 0 && i >= fromIndex && sqlKeywordAt(masked, i, word)) return i;
+  }
+  return -1;
+}
+
+// True when the statement (from `start`) has a WHERE at its own paren depth before its RETURNING.
+// `masked` has strings, quoted names and dollar-quoted text blanked, so WHERE inside them is ignored,
+// and depth 0 ignores WHERE inside subqueries or CTEs.
+function hasOwnWhere(masked, start, end) {
+  let depth = 0;
+  for (let i = start; i < end; i++) {
+    const ch = masked[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (depth === 0) {
+      if (sqlKeywordAt(masked, i, "RETURNING")) return false;
+      if (sqlKeywordAt(masked, i, "WHERE")) return true;
+    }
+  }
+  return false;
+}
+
+function cleanSqlIdentifier(raw) {
+  let s = String(raw || "").trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("`") && s.endsWith("`")) || (s.startsWith("[") && s.endsWith("]"))) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function stripOuterParens(text) {
+  let t = String(text || "").trim();
+  while (t.startsWith("(") && t.endsWith(")")) {
+    const masked = maskSqlLiterals(t);
+    let depth = 0;
+    let closesAt = -1;
+    for (let i = 0; i < masked.length; i++) {
+      if (masked[i] === "(") depth++;
+      else if (masked[i] === ")") {
+        depth--;
+        if (depth === 0) {
+          closesAt = i;
+          break;
+        }
+      }
+    }
+    if (closesAt !== t.length - 1) break;
+    t = t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+// A backfill UPDATE without FROM reaches every NULL only when it has no WHERE, or when its WHERE is exactly
+// `<column> IS NULL` or an OR-chain containing that atom, for any column the same UPDATE fills (table-qualified/quoted/bracketed allowed).
+// AND conditions, including batched backfills (WHERE email IS NULL AND id BETWEEN 1 AND 1000), are
+// deliberately treated as NOT complete: the finding is only a warning, so a partial backfill must warn.
+function whereReachesAllNulls(whereClause, columns, tableName, alias) {
+  const where = stripOuterParens(whereClause);
+  const masked = maskSqlLiterals(where);
+  const disjuncts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (depth === 0 && sqlKeywordAt(masked, i, "OR")) {
+      disjuncts.push(where.slice(start, i));
+      start = i + 2;
+      i += 1;
+    }
+  }
+  disjuncts.push(where.slice(start));
+  const wanted = new Set(columns.map(c => c.toLowerCase()));
+  const tableLower = tableName.toLowerCase();
+  const aliasLower = alias ? alias.toLowerCase() : "";
+  for (const raw of disjuncts) {
+    const atom = stripOuterParens(raw);
+    const m = atom.match(SQL_IS_NULL_ATOM);
+    if (!m) continue;
+    if (!wanted.has(cleanSqlIdentifier(m[2]).toLowerCase())) continue;
+    if (m[1]) {
+      const qualifier = cleanSqlIdentifier(m[1]).toLowerCase();
+      if (qualifier !== tableLower && qualifier !== aliasLower) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isLiteralNullValue(rhs) {
+  const value = stripOuterParens(rhs);
+  return /^NULL(?:\s*::[\s\S]+)?$/i.test(value);
+}
+
+function parseBackfillUpdate(text) {
+  const masked = maskSqlLiterals(text);
+  if (!/^\s*UPDATE\b/i.test(masked)) return null;
+  const updateIdx = masked.search(/\bUPDATE\b/i);
+  const setIdx = findTopLevelKeyword(masked, "SET", updateIdx + 6);
+  if (setIdx === -1) return null;
+
+  const prefix = text.slice(updateIdx + 6, setIdx).trim();
+  const prefixMatch = prefix.match(new RegExp(`^(?:ONLY\\s+)?(${SQL_IDENT}(?:\\s*\\.\\s*${SQL_IDENT})*)(?:\\s+(?:AS\\s+)?(${SQL_IDENT}))?$`, "i"));
+  if (!prefixMatch) return null;
+  const tableRaw = cleanIdentifier(prefixMatch[1]);
+  const alias = prefixMatch[2] ? cleanSqlIdentifier(prefixMatch[2]) : "";
+
+  const afterSet = setIdx + 3;
+  const fromIdx = findTopLevelKeyword(masked, "FROM", afterSet);
+  const whereIdx = findTopLevelKeyword(masked, "WHERE", afterSet);
+  const returningIdx = findTopLevelKeyword(masked, "RETURNING", afterSet);
+  let setEnd = masked.length;
+  for (const idx of [fromIdx, whereIdx, returningIdx]) {
+    if (idx !== -1 && idx < setEnd) setEnd = idx;
+  }
+  const setList = text.slice(afterSet, setEnd);
+  let whereClause = null;
+  if (whereIdx !== -1 && (returningIdx === -1 || whereIdx < returningIdx)) {
+    const whereEnd = returningIdx !== -1 && returningIdx > whereIdx ? returningIdx : text.length;
+    whereClause = text.slice(whereIdx + 5, whereEnd);
+  }
+  return { table: tableRaw, alias, setList, whereClause, joined: fromIdx !== -1 };
+}
+
 // T-107 (E): view names created during a replay. parseSqlFacts runs once per file with the same
 // shared `entities` array, so key this registry on that array to keep view names across files in
 // one replay without adding views to the facts.
@@ -676,25 +818,28 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
     const text = stmt.text;
     const line = stmt.line;
 
-    const updateMatch = text.match(/^\s*UPDATE\s+(?:ONLY\s+)?([^\s]+)\s+(?:(?:AS\s+)?(?!SET\b)\w+\s+)?SET\s+([\s\S]+?)(?:\s+(?:FROM|WHERE|RETURNING)\b[\s\S]*)?;?\s*$/i);
-    if (updateMatch) {
-      const tbl = cleanIdentifier(updateMatch[1]);
-      let depth = 0;
-      let start = 0;
-      const assignments = [];
-      const setList = updateMatch[2];
-      for (let i = 0; i <= setList.length; i++) {
-        const ch = setList[i];
-        if (ch === "(") depth++;
-        else if (ch === ")") depth--;
-        else if ((ch === "," && depth === 0) || i === setList.length) {
-          assignments.push(setList.slice(start, i));
-          start = i + 1;
-        }
-      }
+    const update = parseBackfillUpdate(text);
+    if (update) {
+      const tbl = update.table;
+      const assignments = splitByComma(update.setList);
+      const lhsRe = new RegExp(`^(?:${SQL_IDENT}\\s*\\.\\s*)*(${SQL_IDENT})$`);
+      const filled = [];
       for (const a of assignments) {
-        const m = a.match(/^\s*(?:[^\s=.]+\.)?([^\s=]+)\s*=/);
-        if (m) backfilled.add(`${tbl}.${cleanIdentifier(m[1])}`.toLowerCase());
+        const masked = maskSqlLiterals(a);
+        const eqIdx = masked.indexOf("=");
+        if (eqIdx === -1) continue;
+        const lhs = a.slice(0, eqIdx).trim();
+        const rhs = a.slice(eqIdx + 1).trim();
+        const m = lhs.match(lhsRe);
+        if (!m) continue;
+        const col = cleanSqlIdentifier(m[1]);
+        if (!col || isLiteralNullValue(rhs)) continue;
+        filled.push(col);
+      }
+      // UPDATE ... FROM fills from another table and its WHERE is the join. That is the usual correct backfill
+      // (42 of 43 extra warnings on 3,761 public migration files came from it), so it counts as complete.
+      if (update.joined || update.whereClause === null || whereReachesAllNulls(update.whereClause, filled, tbl, update.alias)) {
+        for (const col of filled) backfilled.add(`${tbl}.${col}`.toLowerCase());
       }
       continue;
     }
@@ -951,10 +1096,11 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
       continue;
     }
 
-    // DELETE FROM without WHERE
+    // DELETE FROM without its own WHERE
     const deleteAllMatch = text.match(/^\s*DELETE\s+FROM\s+(?:ONLY\s+)?("[^"]+"|`[^`]+`|[^\s;(]+)/i);
     if (deleteAllMatch) {
-      if (!/\bWHERE\b/i.test(text)) {
+      const masked = maskSqlLiterals(text);
+      if (!hasOwnWhere(masked, deleteAllMatch[0].length, masked.length)) {
         const rawTableName = deleteAllMatch[1];
         const tableName = cleanIdentifier(rawTableName);
         if (tableName) {
@@ -997,19 +1143,9 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
           }
         }
         const seg = masked.slice(delIdx, end);
-        let rel = 0;
-        let hasWhere = false;
-        for (let k = 0; k < seg.length; k++) {
-          if (seg[k] === "(") rel++;
-          else if (seg[k] === ")") rel--;
-          if (rel === 0 && (k === 0 || !/[A-Za-z0-9_$]/.test(seg[k - 1])) && /^WHERE\b/i.test(seg.slice(k, k + 5))) {
-            hasWhere = true;
-            break;
-          }
-        }
-        if (hasWhere) continue;
         const headMatch = text.slice(delIdx).match(/^DELETE\s+FROM\s+(?:ONLY\s+)?("[^"]+"|`[^`]+`|[^\s;(]+)/i);
         if (!headMatch) continue;
+        if (hasOwnWhere(seg, headMatch[0].length, seg.length)) continue;
         const tableName = cleanIdentifier(headMatch[1]);
         if (!tableName) continue;
         const lineOffset = (text.slice(0, delIdx).match(/\n/g) || []).length;

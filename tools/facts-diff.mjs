@@ -806,21 +806,38 @@ function diffEntityLayer(baseEntities, headEntities, {
       // api.param_required_added
       const bParams = Array.isArray(bAttrs.requiredParams) ? bAttrs.requiredParams : [];
       const hParams = Array.isArray(hAttrs.requiredParams) ? hAttrs.requiredParams : [];
+      const bParamKeys = Array.isArray(bAttrs.requiredParamKeys) ? bAttrs.requiredParamKeys : null;
+      const hParamKeys = Array.isArray(hAttrs.requiredParamKeys) ? hAttrs.requiredParamKeys : null;
       // T-107 (D): a path parameter is part of the route itself ({orgId} in /orgs/{orgId}), so
       // declaring it required is not a new requirement for clients.
       const routePath = String(headEnt.name || "").split(" ").slice(1).join(" ");
-      for (const p of hParams) {
-        if (routePath.includes(`{${p}}`)) continue;
-        if (!bParams.includes(p)) {
-          events.push({
-            type: "api.param_required_added",
-            entityId: id,
-            kind: "api.route",
-            after: p,
-            source,
-            message: `API route '${headEnt.name}' added required parameter '${p}'`
-          });
+      // New facts carry requiredParamKeys ("<in>:<name>"). Older stored facts/snapshots have only
+      // requiredParams names; fall back to the name-only comparison for them so they still load and
+      // compare without false findings.
+      const addedRequiredParams = [];
+      if (bParamKeys && hParamKeys) {
+        for (const key of hParamKeys) {
+          const sep = key.indexOf(":");
+          const location = sep === -1 ? "" : key.slice(0, sep);
+          const p = sep === -1 ? key : key.slice(sep + 1);
+          if (location === "path") continue;
+          if (!bParamKeys.includes(key)) addedRequiredParams.push(p);
         }
+      } else {
+        for (const p of hParams) {
+          if (routePath.includes(`{${p}}`)) continue;
+          if (!bParams.includes(p)) addedRequiredParams.push(p);
+        }
+      }
+      for (const p of addedRequiredParams) {
+        events.push({
+          type: "api.param_required_added",
+          entityId: id,
+          kind: "api.route",
+          after: p,
+          source,
+          message: `API route '${headEnt.name}' added required parameter '${p}'`
+        });
       }
 
       // api.request_required_added
