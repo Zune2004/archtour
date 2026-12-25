@@ -178,3 +178,11 @@ test("example 5: scan head writes one JSON spec under 2 MB with no absolute loca
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("the root README quickstart shows one pass and one block that hold", () => {
+  const readme = fs.readFileSync(path.join(repoRoot, "README.md"), "utf8");
+  const quickstart = readme.slice(readme.indexOf("## Quickstart"));
+  const shown = [...quickstart.matchAll(/^node tools\/cli\.mjs (check examples\S* \S+).*exit code (\d)/gm)];
+  assert.deepEqual(shown.map((m) => m[2]), ["0", "2"]);
+  for (const [, args, code] of shown) assert.equal(runCli(args.split(" ")).status, Number(code), args);
+});

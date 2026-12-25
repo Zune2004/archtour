@@ -18,9 +18,19 @@ Free and open source, runs offline in your CI.
 
 ## Quickstart
 
-Run Archtour directly in your repository to check changed files against your base branch:
-
 Needs Node.js 22.12 or newer.
+
+**See it work first.** The [demo folder](https://github.com/Zune2004/archtour/tree/main/examples/demo-repo) holds one small
+service before and after a risky change:
+
+```bash
+git clone https://github.com/Zune2004/archtour && cd archtour && npm ci
+node tools/cli.mjs check examples/demo-repo/base examples/demo-repo/base   # no change: passes, exit code 0
+node tools/cli.mjs check examples/demo-repo/base examples/demo-repo/head   # dropped column, removed route: blocked, exit code 2
+```
+
+**Then in your own repository,** check the changed files against your base branch (replace `origin/main` if yours has another
+name; without a remote, use a local branch such as `main`):
 
 ```bash
 npx archtour check --changed-from origin/main .
@@ -29,13 +39,13 @@ npx archtour check --changed-from origin/main .
 > [!NOTE]
 > Untracked files are not checked unless `--include-untracked`; commit (or pass the flag) first.
 
-From a clone instead of npm: `git clone https://github.com/Zune2004/archtour && cd archtour && npm ci`, then
+From the clone instead of npm:
 `node tools/cli.mjs check --changed-from origin/main /path/to/your/repo`.
 
 To audit past commits across your repository history, run `audit-history` as the second command:
 
 ```bash
-node tools/cli.mjs audit-history . --max-commits 200
+npx archtour audit-history . --max-commits 200
 ```
 
 > [!NOTE]
