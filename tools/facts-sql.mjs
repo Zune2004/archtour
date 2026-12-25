@@ -622,6 +622,230 @@ function maskSqlLiterals(text) {
 }
 
 const SQL_IDENT = "(?:\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`|\\[[^\\]]+\\]|[A-Za-z_][A-Za-z0-9_$]*)";
+const SQL_NAME = `${SQL_IDENT}(?:\\s*\\.\\s*${SQL_IDENT})*`;
+const QUALIFIED_ALTER_TABLE = new RegExp(`^ALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:ONLY\\s+)?(${SQL_NAME})\\s+([\\s\\S]+)$`, "i");
+const QUALIFIED_CREATE_TABLE = new RegExp(`^CREATE\\s+(?:(?:TEMPORARY|TEMP|UNLOGGED)\\s+)?TABLE\\s+(IF\\s+NOT\\s+EXISTS\\s+)?(${SQL_NAME})(?=\\s*(?:\\(|\\s+AS\\b))`, "i");
+const CREATE_INDEX = new RegExp(`^CREATE\\s+(UNIQUE\\s+)?INDEX\\s+(?:CONCURRENTLY\\s+)?(?:IF\\s+NOT\\s+EXISTS\\s+)?(${SQL_NAME})\\s+ON\\s+(?:ONLY\\s+)?(${SQL_NAME})\\s*(?:USING\\s+${SQL_IDENT}\\s*)?(?=\\()`, "i");
+const DROP_INDEX = /^DROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?([\s\S]+?)(?:\s+(?:CASCADE|RESTRICT))?$/i;
+const DROP_TABLE = /^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([\s\S]+?)(?:\s+(?:CASCADE|RESTRICT))?\s*$/i;
+const ALTER_RENAME_TABLE = new RegExp(`^ALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:ONLY\\s+)?(${SQL_NAME})\\s+RENAME\\s+TO\\s+(${SQL_IDENT})$`, "i");
+const CONSTRAINT_NAME = new RegExp(`^CONSTRAINT\\s+(${SQL_IDENT})\\s+`, "i");
+const ADD_COLUMN = new RegExp(`^ADD\\s+(?:COLUMN\\s+)?(IF\\s+NOT\\s+EXISTS\\s+)?(${SQL_IDENT})\\s+([\\s\\S]+)$`, "i");
+const DROP_CONSTRAINT = new RegExp(`^DROP\\s+(?:CONSTRAINT|FOREIGN\\s+KEY|CHECK|INDEX|KEY)\\s+(?:IF\\s+EXISTS\\s+)?(${SQL_IDENT})(?:\\s+(?:CASCADE|RESTRICT))?$`, "i");
+const STRICT_TEXT_INDEX_COLUMN = new RegExp(`^(?:lower|upper)\\s*\\(\\s*(${SQL_IDENT})\\s*\\)(?:\\s+(?:ASC|DESC))?$`, "i");
+const SIMPLE_INDEX_COLUMN = new RegExp(`^(${SQL_IDENT})(?:\\s+(?:ASC|DESC))?(?:\\s+NULLS\\s+(?:FIRST|LAST))?$`, "i");
+const PLAIN_NAME = new RegExp(`^${SQL_NAME}$`);
+const SQL_IDENTIFIER_TOKEN = new RegExp(SQL_IDENT, "g");
+
+function qualifiedIdentifier(raw) {
+  return (raw.match(SQL_IDENTIFIER_TOKEN) || []).map(cleanSqlIdentifier);
+}
+
+function constraintColumnList(text) {
+  const masked = maskSqlLiterals(text);
+  if (masked[0] !== "(") return [];
+  let depth = 0;
+  for (let i = 0; i < masked.length; i++) {
+    if (masked[i] === "(") depth++;
+    else if (masked[i] === ")" && --depth === 0) {
+      return splitByComma(text.slice(1, i), { bracketIdentifiers: true });
+    }
+  }
+  return [];
+}
+
+// PostgreSQL and SQLite name indexes in the table's schema. A standalone DROP INDEX has
+// no ON table clause, so use the owner from earlier migrations when the replay knows it.
+const indexOwnersByEntities = new WeakMap();
+const INSERT_TARGET = new RegExp(`^INSERT\\s+INTO\\s+(${SQL_NAME})(?=\\s|\\(|$)`, "i");
+const UPDATE_TARGET = new RegExp(`^UPDATE\\s+(?:ONLY\\s+)?(${SQL_NAME})(?=\\s|$)`, "i");
+const ASSIGNMENT_COLUMN = new RegExp(`^(?:${SQL_IDENT}\\s*\\.\\s*)*(${SQL_IDENT})$`);
+
+function constraintEvents(statements, file, entities) {
+  const indexOwners = indexOwnersByEntities.get(entities) || new Map();
+  indexOwnersByEntities.set(entities, indexOwners);
+  const created = new Set();
+  const droppedConstraints = new Set();
+  const droppedIndexes = new Map();
+  const nullableColumns = new Map();
+  const reported = new Set();
+  const events = [];
+
+  const tableKey = parts => JSON.stringify(parts.map(part => part.toLowerCase()));
+  const nameKey = (table, name) => JSON.stringify([table, name.toLowerCase()]);
+  const indexKey = (parts, schema) => nameKey(tableKey(parts.length > 1 ? parts.slice(0, -1) : schema), parts.at(-1));
+
+  function report(tableParts, kind, name, line) {
+    const table = tableKey(tableParts);
+    const key = nameKey(table, name);
+    if (created.has(table) || droppedConstraints.has(key) || reported.has(key)) return;
+    reported.add(key);
+    const tableName = tableParts.join(".");
+    const canDefer = kind === "CHECK" || kind === "FOREIGN KEY";
+    const remedy = canDefer ? "Clean the rows first, or use NOT VALID and validate later." : "Clean the rows first.";
+    events.push({
+      type: "sql.constraint_on_existing_rows",
+      entityId: `db.constraint:${key}`,
+      kind: "db.constraint",
+      source: { file, line },
+      message: `Adding ${kind} '${name}' to table '${tableName}' can fail on existing rows. ${remedy}`
+    });
+  }
+
+  for (const { text, line } of statements) {
+    const create = text.match(QUALIFIED_CREATE_TABLE);
+    if (create) {
+      const parts = qualifiedIdentifier(create[2]);
+      if (!create[1] || !entities.some(e => e.kind === "db.table" && e.name.toLowerCase() === parts.at(-1).toLowerCase())) {
+        created.add(tableKey(parts));
+      }
+      continue;
+    }
+
+    const dropTable = text.match(DROP_TABLE);
+    if (dropTable) {
+      for (const name of splitByComma(dropTable[1], { bracketIdentifiers: true })) {
+        const key = tableKey(qualifiedIdentifier(name));
+        created.delete(key);
+        nullableColumns.delete(key);
+        for (const [index, owner] of indexOwners) {
+          if (owner === key) indexOwners.delete(index);
+        }
+      }
+      continue;
+    }
+
+    const dropIndex = text.match(DROP_INDEX);
+    if (dropIndex) {
+      for (const item of splitByComma(dropIndex[1], { bracketIdentifiers: true })) {
+        const named = item.match(new RegExp(`^(${SQL_NAME})\\s+ON\\s+(${SQL_NAME})$`, "i"));
+        if (named) {
+          const parts = qualifiedIdentifier(named[2]);
+          const key = indexKey(qualifiedIdentifier(named[1]), parts.slice(0, -1));
+          droppedIndexes.set(key, tableKey(parts));
+          indexOwners.delete(key);
+        } else if (PLAIN_NAME.test(item)) {
+          const key = indexKey(qualifiedIdentifier(item), []);
+          if (!droppedIndexes.has(key)) droppedIndexes.set(key, indexOwners.get(key));
+          indexOwners.delete(key);
+        }
+      }
+      continue;
+    }
+
+    const index = text.match(CREATE_INDEX);
+    if (index) {
+      const parts = qualifiedIdentifier(index[3]);
+      const table = tableKey(parts);
+      const indexParts = qualifiedIdentifier(index[2]);
+      const key = indexKey(indexParts, parts.slice(0, -1));
+      indexOwners.set(key, table);
+      const spec = text.slice(index[0].length);
+      const nullsDistinct = !/\bNULLS\s+NOT\s+DISTINCT\b/i.test(maskSqlLiterals(spec));
+      const hasNullColumn = nullsDistinct && usesOnlyNewNullColumns(spec, nullableColumns.get(table));
+      const isReplacement = droppedIndexes.has(key) && (droppedIndexes.get(key) ?? table) === table;
+      if (index[1] && !isReplacement && !hasNullColumn) report(parts, "UNIQUE INDEX", indexParts.at(-1), line);
+      continue;
+    }
+
+    // A write before the constraint can invalidate the guaranteed NULL values.
+    if (nullableColumns.size) {
+      const insert = text.match(INSERT_TARGET);
+      if (insert) nullableColumns.delete(tableKey(qualifiedIdentifier(insert[1])));
+      const target = text.match(UPDATE_TARGET);
+      const nullable = target && nullableColumns.get(tableKey(qualifiedIdentifier(target[1])));
+      if (nullable?.size) {
+        const update = parseBackfillUpdate(text);
+        if (!update) {
+          nullable.clear();
+        } else {
+          for (const assignment of splitByComma(update.setList, { bracketIdentifiers: true })) {
+            const equals = maskSqlLiterals(assignment).indexOf("=");
+            const lhs = equals < 0 ? null : assignment.slice(0, equals).trim().match(ASSIGNMENT_COLUMN);
+            if (!lhs) {
+              nullable.clear();
+              break;
+            }
+            if (!isLiteralNullValue(assignment.slice(equals + 1))) nullable.delete(cleanSqlIdentifier(lhs[1]).toLowerCase());
+          }
+        }
+      }
+    }
+
+    const alter = text.match(QUALIFIED_ALTER_TABLE);
+    if (!alter) continue;
+    const parts = qualifiedIdentifier(alter[1]);
+    const table = tableKey(parts);
+    const nocheck = /^WITH\s+NOCHECK\s+/i;
+    const skipValidation = nocheck.test(alter[2]);
+    const actions = splitByComma(alter[2].replace(nocheck, ""), { bracketIdentifiers: true });
+    const nullable = nullableColumns.get(table) || new Set();
+    nullableColumns.set(table, nullable);
+
+    // A multi-action ALTER can add the column after the constraint in the statement.
+    const additions = actions.map(action => {
+      if (/^ADD\s+(?!COLUMN\b)(?:CONSTRAINT|PRIMARY|FOREIGN|UNIQUE|CHECK|INDEX|KEY|FULLTEXT|SPATIAL|PARTITION|PROJECTION)\b/i.test(action)) return null;
+      const add = action.match(ADD_COLUMN);
+      if (!add) return null;
+      const column = cleanSqlIdentifier(add[2]);
+      const masked = maskSqlLiterals(add[3]);
+      const defaultIdx = findTopLevelKeyword(masked, "DEFAULT");
+      const hasGeneratedValue = /\b(?:serial|bigserial|smallserial|AUTO_INCREMENT|IDENTITY|GENERATED)\b/i.test(masked);
+      const needsValue = /\b(?:NOT\s+NULL|PRIMARY\s+KEY)\b/i.test(masked);
+      const hasNullDefault = defaultIdx >= 0 && /^\s*NULL(?=\s|::|$)/i.test(add[3].slice(defaultIdx + 7));
+      const isNull = !add[1] && !hasGeneratedValue && !needsValue && (defaultIdx === -1 || hasNullDefault);
+      if (isNull) nullable.add(column.toLowerCase());
+      return { column, masked, definition: add[3], isNull };
+    });
+
+    for (const [i, action] of actions.entries()) {
+      const drop = action.match(DROP_CONSTRAINT);
+      if (drop) {
+        droppedConstraints.add(nameKey(table, cleanSqlIdentifier(drop[1])));
+        continue;
+      }
+      if (skipValidation) continue;
+
+      const inline = additions[i];
+      if (inline) {
+        const ref = findTopLevelKeyword(inline.masked, "REFERENCES");
+        if (ref < 0 || inline.isNull || /\bNOT\s+VALID\s*$/i.test(inline.masked)) continue;
+        const named = inline.definition.slice(0, ref).match(new RegExp(`\\bCONSTRAINT\\s+(${SQL_IDENT})\\s*$`, "i"));
+        report(parts, "FOREIGN KEY", named ? cleanSqlIdentifier(named[1]) : inline.column, line);
+        continue;
+      }
+
+      const add = action.match(/^ADD\s+([\s\S]+)$/i);
+      if (!add) continue;
+      const named = add[1].match(CONSTRAINT_NAME);
+      const body = add[1].slice(named?.[0].length || 0);
+      const kindMatch = body.match(/^(CHECK|FOREIGN\s+KEY|UNIQUE)\b\s*/i);
+      if (!kindMatch || /\bNOT\s+VALID\s*$/i.test(maskSqlLiterals(body))) continue;
+      const kind = kindMatch[1].toUpperCase().replace(/\s+/g, " ");
+      let spec = body.slice(kindMatch[0].length);
+      const uniqueIndex = kind === "UNIQUE" && spec.match(new RegExp(`^(?:INDEX|KEY)\\s*(${SQL_IDENT})?\\s*(?=\\()`, "i"));
+      if (uniqueIndex) spec = spec.slice(uniqueIndex[0].length);
+      if (kind === "UNIQUE" && /^USING\s+INDEX\b/i.test(spec)) continue;
+      const keys = spec.replace(/^NULLS\s+(?:NOT\s+)?DISTINCT\s*/i, "");
+      if (kind !== "CHECK" && !/^NULLS\s+NOT\s+DISTINCT\b/i.test(spec) && usesOnlyNewNullColumns(keys, nullable)) continue;
+      const explicitName = named?.[1] || uniqueIndex?.[1];
+      const name = explicitName ? cleanSqlIdentifier(explicitName) : `(${constraintColumnList(keys).join(", ").replace(/\s+/g, " ").slice(0, 80)})`;
+      report(parts, kind, name, line);
+    }
+  }
+  return events;
+}
+
+function usesOnlyNewNullColumns(spec, nullable) {
+  if (!nullable?.size) return false;
+  const columns = constraintColumnList(spec);
+  return columns.length > 0 && columns.every(column => {
+    // LOWER and UPPER preserve NULL. Arbitrary expressions (such as COALESCE) may produce a value.
+    const match = column.match(SIMPLE_INDEX_COLUMN) || column.match(STRICT_TEXT_INDEX_COLUMN);
+    return match && nullable.has(cleanSqlIdentifier(match[1]).toLowerCase());
+  });
+}
+
 const SQL_IS_NULL_ATOM = new RegExp(`^(?:(${SQL_IDENT})\\s*\\.\\s*)?(${SQL_IDENT})\\s+IS\\s+NULL$`, "i");
 
 function sqlKeywordAt(text, i, word) {
@@ -763,6 +987,90 @@ function parseBackfillUpdate(text) {
   return { table: tableRaw, alias, setList, whereClause, joined: fromIdx !== -1 };
 }
 
+const COPY_TARGET = new RegExp(`^INSERT\\s+INTO\\s+(${SQL_NAME})(?=\\s|\\()`, "i");
+const COPY_SOURCE = new RegExp(`^(${SQL_NAME})(?:\\s+(?:AS\\s+)?${SQL_IDENT})?$`, "i");
+const COPY_COLUMN = new RegExp(`^(?:${SQL_IDENT}\\s*\\.\\s*)*(?:${SQL_IDENT}|\\*)$`, "i");
+
+function sqliteTableKey(parts) {
+  const names = parts.map(name => name.toLowerCase());
+  return JSON.stringify(names[0] === "main" && names.length === 2 ? names.slice(1) : names);
+}
+
+function copiesWholeTable(text, from, to) {
+  const target = text.match(COPY_TARGET);
+  if (!target || sqliteTableKey(qualifiedIdentifier(target[1])) !== to) return false;
+  const masked = maskSqlLiterals(text);
+  const select = findTopLevelKeyword(masked, "SELECT", target[0].length);
+  if (select < 0 || !/^\s*(?:\([^()]*\))?\s*$/.test(masked.slice(target[0].length, select))) return false;
+  const source = findTopLevelKeyword(masked, "FROM", select + 6);
+  if (source < 0 || ["WHERE", "LIMIT", "GROUP", "HAVING", "UNION", "EXCEPT", "INTERSECT"]
+    .some(keyword => findTopLevelKeyword(masked, keyword, source + 4) >= 0)) return false;
+  const columns = splitByComma(text.slice(select + 6, source));
+  if (!columns.length || !columns.every(column => COPY_COLUMN.test(column))) return false;
+  const order = findTopLevelKeyword(masked, "ORDER", source + 4);
+  const sourceTable = text.slice(source + 4, order === -1 ? undefined : order).trim().match(COPY_SOURCE);
+  return Boolean(sourceTable && sqliteTableKey(qualifiedIdentifier(sourceTable[1])) === from);
+}
+
+// A rename-first rebuild must recreate the original table, copy its rows back, and
+// drop the renamed table, in that order. Keep the exact statement indexes for replay.
+function renameFirstRebuilds(statements) {
+  const pending = new Map();
+  const renames = new Map();
+  const drops = new Map();
+  for (const [index, { text }] of statements.entries()) {
+    const rename = text.match(ALTER_RENAME_TABLE);
+    if (rename) {
+      const parts = qualifiedIdentifier(rename[1]);
+      const to = sqliteTableKey(parts);
+      const from = sqliteTableKey([...parts.slice(0, -1), cleanSqlIdentifier(rename[2])]);
+      for (const [name, rebuild] of pending) {
+        if (name === to || name === from || rebuild.to === to || rebuild.to === from) pending.delete(name);
+      }
+      if (to !== from) pending.set(from, { to, index, created: null, copied: false });
+      continue;
+    }
+    if (!pending.size) continue;
+
+    const create = text.match(QUALIFIED_CREATE_TABLE);
+    if (create) {
+      const name = sqliteTableKey(qualifiedIdentifier(create[2]));
+      const replacement = !/^CREATE\s+TEMP(?:ORARY)?\b/i.test(text) && /^\s*\(/.test(text.slice(create[0].length));
+      pending.delete(name);
+      for (const rebuild of pending.values()) {
+        if (rebuild.to === name) {
+          rebuild.created = replacement ? index : null;
+          rebuild.copied = false;
+        }
+      }
+      continue;
+    }
+
+    const drop = text.match(DROP_TABLE);
+    if (drop) {
+      for (const raw of splitByComma(drop[1], { bracketIdentifiers: true })) {
+        const name = sqliteTableKey(qualifiedIdentifier(raw));
+        const rebuild = pending.get(name);
+        if (rebuild?.copied) {
+          renames.set(rebuild.index, rebuild.created);
+          if (!drops.has(index)) drops.set(index, new Set());
+          drops.get(index).add(name);
+        }
+        pending.delete(name);
+        for (const [source, active] of pending) {
+          if (active.to === name) pending.delete(source);
+        }
+      }
+      continue;
+    }
+
+    for (const [from, rebuild] of pending) {
+      if (rebuild.created !== null && copiesWholeTable(text, from, rebuild.to)) rebuild.copied = true;
+    }
+  }
+  return { renames, drops };
+}
+
 // T-107 (E): view names created during a replay. parseSqlFacts runs once per file with the same
 // shared `entities` array, so key this registry on that array to keep view names across files in
 // one replay without adding views to the facts.
@@ -785,7 +1093,7 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
   const createdSchemasInThisFile = new Set();
   const views = viewsByEntities.get(entities) || new Set();
   viewsByEntities.set(entities, views);
-  const fileEvents = [];
+  const fileEvents = constraintEvents(statements, filePath, entities);
 
   // T-103: SQLite cannot alter columns, so migrations rebuild a table:
   // CREATE TABLE new_x; INSERT ...; DROP TABLE x; ALTER TABLE new_x RENAME TO x.
@@ -807,6 +1115,8 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
     }
     return renames;
   });
+  const rebuilds = renameFirstRebuilds(statements);
+  const rebuiltIds = new Map();
   let stmtIndex = -1;
 
   // Helper maps to inspect current entities state
@@ -878,6 +1188,7 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
     if (createTableMatch) {
       const rawTableName = createTableMatch[1];
       const tableName = cleanIdentifier(rawTableName);
+      const previousIds = rebuiltIds.get(stmtIndex);
       if (!/\bIF\s+NOT\s+EXISTS\b/i.test(createTableMatch[0])) {
         const qName = cleanQualifiedName(rawTableName);
         if (qName) {
@@ -921,7 +1232,7 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
         const tableSource = { file: filePath, line };
         entities.push({
           kind: "db.table",
-          id: getStableId("db.table", tableName, tableSource),
+          id: previousIds?.table ?? getStableId("db.table", tableName, tableSource),
           name: tableName,
           source: tableSource,
           attrs: { name: tableName }
@@ -960,7 +1271,7 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
 
           entities.push({
             kind: "db.column",
-            id: getStableId("db.column", `${tableName}.${col.name}`, colSource),
+            id: previousIds?.columns.get(col.name.toLowerCase()) ?? getStableId("db.column", `${tableName}.${col.name}`, colSource),
             name: col.name,
             source: colSource,
             attrs: {
@@ -1001,7 +1312,7 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
     }
 
     // 2. DROP TABLE
-    const dropTableMatch = text.match(/^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([\s\S]+?)(?:\s+(?:CASCADE|RESTRICT))?\s*$/i);
+    const dropTableMatch = text.match(DROP_TABLE);
     if (dropTableMatch) {
       const rawTables = splitByComma(dropTableMatch[1], { bracketIdentifiers: true });
       for (const rt of rawTables) {
@@ -1033,7 +1344,8 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
         });
 
         // FP3: a table created and dropped in the same migration produces no drop finding
-        if (!createdInThisFile.has(tLower) && !tempTablesInThisFile.has(tLower) && !views.has(tLower) && !rebuildRenameLater) {
+        if (!createdInThisFile.has(tLower) && !tempTablesInThisFile.has(tLower) && !views.has(tLower) && !rebuildRenameLater
+            && !rebuilds.drops.get(stmtIndex)?.has(sqliteTableKey(qualifiedIdentifier(rt)))) {
           fileEvents.push({
             type: "sql.drop_table",
             entityId: `db.table:${tName}`,
@@ -1287,6 +1599,14 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
         if (renameTableMatch) {
           const newTableName = cleanIdentifier(renameTableMatch[1]);
           const tblEnt = findTableEntity(tableName);
+          if (rebuilds.renames.has(stmtIndex)) {
+            // The replay ID registry remembers the original IDs. Reuse them for the
+            // replacement so retained columns match their counterparts in the base.
+            const columns = new Map(entities
+              .filter(e => e.kind === "db.column" && e.attrs?.table?.toLowerCase() === tableName.toLowerCase())
+              .map(e => [e.name.toLowerCase(), e.id]));
+            rebuiltIds.set(rebuilds.renames.get(stmtIndex), { table: tblEnt?.id, columns });
+          }
           if (tblEnt) {
             tblEnt.name = newTableName;
             tblEnt.attrs.name = newTableName;
@@ -1300,6 +1620,7 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
               ent.source = { file: filePath, line };
             }
           }
+          if (rebuilds.renames.has(stmtIndex)) continue;
           fileEvents.push({
             type: "sql.rename",
             entityId: `db.table:${newTableName}`,
@@ -1598,16 +1919,25 @@ function getMigrationVersionPrefix(filePath) {
   return null;
 }
 
+function gooseStep(source) {
+  const path = source.path.replace(/\\/g, "/");
+  if (/(?:^|\/)prisma\/migrations\//i.test(path)) return null;
+  const version = path.split("/").pop().match(/^(\d+)_.+\.sql$/i)?.[1];
+  const content = normalizeMigrationContent(source.content);
+  if (!version || !/^[ \t]*--[ \t]*\+goose[ \t]+Up[ \t]*$/m.test(content)) return null;
+  return JSON.stringify([path.slice(0, path.lastIndexOf("/")), version, content]);
+}
+
 /**
  * A `LATEST.sql` beside the steps shows the present full schema for new installs, so changing it rewrites no history.
- * A folder with a digit below the migrations folder is a step (`2024_x/latest.sql`), so the file stays a step there.
+ * A numbered folder below the migrations folder is a step (`2024_x/latest.sql`, `v2/`), so the file stays a step there.
  * `schema.sql` is not included: many projects run that file itself as their only migration.
  */
 function isSchemaSnapshot(filePath) {
   const parts = filePath.toLowerCase().split("/");
   if (parts.pop() !== "latest.sql") return false;
   const root = parts.findLastIndex((s) => /^(migrations?|migrate|flyway|drizzle)$/.test(s));
-  return !parts.slice(root + 1).some((s) => /\d/.test(s));
+  return !parts.slice(root + 1).some((s) => /^v?\d/.test(s));
 }
 
 /**
@@ -1635,8 +1965,28 @@ export function diffSqlFacts(base = {}, head = {}, events = [], isTruncated = fa
 
   const getDir = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : ".");
 
+  // Reserve unchanged goose steps before the generic content matcher can pair
+  // two identical files that have different migration numbers.
+  const gooseBase = new Map();
+  const gooseLabelChanges = new Set();
+  for (const b of missingInHead) {
+    const key = gooseStep(b);
+    if (key) gooseBase.set(key, b);
+  }
+  for (const h of newInHead) {
+    const key = gooseStep(h);
+    const b = gooseBase.get(key);
+    if (!b) continue;
+    renamePairings.set(h.path, b);
+    pairedBasePaths.add(b.path);
+    pairedHeadPaths.add(h.path);
+    gooseLabelChanges.add(h.path);
+    gooseBase.delete(key);
+  }
+
   // Pair renames between missingInHead and newInHead
   for (const h of newInHead) {
+    if (pairedHeadPaths.has(h.path)) continue;
     let matchedBase = null;
 
     // 1. Git explicit rename match
@@ -1701,7 +2051,7 @@ export function diffSqlFacts(base = {}, head = {}, events = [], isTruncated = fa
         folderMoves.set(key, { fromDir, toDir, files: [] });
       }
       folderMoves.get(key).files.push({ hPath, bSrc });
-    } else {
+    } else if (!gooseLabelChanges.has(hPath)) {
       individualRenames.push({ hPath, bSrc });
     }
   }
@@ -1775,6 +2125,24 @@ export function diffSqlFacts(base = {}, head = {}, events = [], isTruncated = fa
   // 4. Statement-level events: every statement of a new migration; for an edited/renamed migration only the statements
   //    the edit added (a DROP COLUMN slipped into an applied file), not the ones already there in base.
   //    For Flyway repeatable (R__*.sql) files, statements are judged as new statements.
+  // A table that one new migration creates holds no data yet when a later new one drops or trims it.
+  const bornHere = new Map();
+  if (!isTruncated) {
+    const known = new Set((base.entities || []).filter(e => e.kind === "db.table").map(e => e.name.toLowerCase()));
+    for (const h of newInHead) {
+      if (renamePairings.has(h.path)) continue;
+      for (const { text } of splitSqlStatements(stripDbmateDownSections(h.content, h.path))) {
+        const create = text.match(QUALIFIED_CREATE_TABLE);
+        const name = create && !create[1] && qualifiedIdentifier(create[2]).at(-1).toLowerCase();
+        if (name && !known.has(name) && !(bornHere.get(name) <= h.path)) bornHere.set(name, h.path);
+      }
+    }
+  }
+  const holdsNoDataYet = (ev, path) => {
+    if (ev.type !== "sql.drop_table" && ev.type !== "sql.drop_column") return false;
+    const born = bornHere.get(ev.entityId.replace(/^db\.(?:table|column):/, "").split(".")[0].toLowerCase());
+    return born !== undefined && born < path && getDir(born) === getDir(path);
+  };
   for (const [path, headSrc] of headMap.entries()) {
     const baseSrc = baseMap.get(path) || renamePairings.get(path);
     if (baseSrc && normalizeMigrationContent(baseSrc.content) === normalizeMigrationContent(headSrc.content)) continue;
@@ -1787,7 +2155,7 @@ export function diffSqlFacts(base = {}, head = {}, events = [], isTruncated = fa
     } else {
       const already = new Set((baseSrc?.events || []).map(ev => `${ev.type}\u0000${ev.entityId}`));
       for (const ev of headSrc.events || []) {
-        if (!already.has(`${ev.type}\u0000${ev.entityId}`)) events.push(ev);
+        if (!already.has(`${ev.type}\u0000${ev.entityId}`) && !(!baseSrc && holdsNoDataYet(ev, path))) events.push(ev);
       }
     }
   }
@@ -1966,6 +2334,15 @@ export const SQL_RECOMMENDED_RULES = [
     adjustable: true,
     owners: [],
     message: "Adding or setting a NOT NULL column without a DEFAULT will fail on non-empty tables.",
+    docs: "https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#3-built-in-pack-archtourrecommended"
+  },
+  {
+    id: "sql-constraint-on-existing-rows",
+    on: "sql.constraint_on_existing_rows",
+    level: "warn",
+    adjustable: true,
+    owners: [],
+    message: "Existing rows may violate a new constraint.",
     docs: "https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#3-built-in-pack-archtourrecommended"
   },
   {

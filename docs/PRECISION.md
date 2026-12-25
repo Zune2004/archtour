@@ -22,6 +22,26 @@ Every finding that disappeared was checked by hand against the diff. The Prisma 
 
 The same audit on the same clones with 0.6.0 reports 88 blocking commits across 14 repositories (the two repositories cloned after the first audit are included; they had no blocking commits in the earlier run), against 38 before. Of the 51 new blocking commits, 44 are changed files the check could not look at (reported as not checked, which blocks by design) and 7 are GraphQL breaking changes, a rule that did not exist then. One earlier blocking commit no longer blocks. These 51 commits were not hand-checked, so the 95% figure is not claimed for 0.6.0.
 
+## Unseen repositories, 26-12-2026
+
+Seven public repositories that were never used to write or tune a rule: usememos/memos, hatchet-dev/hatchet, LemmyNet/lemmy, rust-lang/crates.io, linkwarden/linkwarden, svix/svix-webhooks and openmeterio/openmeter, the newest 600 commits of each. An eighth, windmill-labs/windmill, made the check run out of memory on a `.proto` file; that fault is fixed, and the repository is not in the numbers.
+
+From the commits that change SQL migrations, Prisma schemas, OpenAPI, protobuf or GraphQL files (diffs of at most 500 lines) we drew at random up to 8 blocked and 12 passed commits per repository: 110 commits. Two models from different makers labelled every diff without knowing what the check had said. Disagreements, and blocked commits that both called safe, were read again one by one. Twelve diffs were labelled a second time, because the first version hid that a migration file had been renamed.
+
+First run, before any fix (code of 26-12-2026, after 0.6.0):
+
+| Result of the check | Commits | Right | Wrong |
+| --- | ---: | ---: | ---: |
+| Blocked | 44 | 36 (82%) | 8 false blocks |
+| Passed | 66 | 58 safe | 8 harmful: 4 with a warning that names the change, 4 without a word |
+
+So of 44 harmful commits in the sample the check blocked 36, warned about 4 and missed 4. Blocked commits are over-represented in the sample, so these shares are not the shares in a repository.
+
+- False blocks: a `LATEST.sql` snapshot read as an edited step (3), a goose step that only got a new label (3), a SQLite table rebuild that renames first (1), a table created and dropped by two new steps of the same change (1).
+- Missed: a CHECK, a foreign key and a unique index that existing rows can violate (3), and a tighter `maxLength` on a request field in OpenAPI (1).
+
+After the fixes the same 110 commits give no false SQL block, and the three constraint cases give the new warning `sql-constraint-on-existing-rows`. No correct block was lost; one commit that was blocked for a wrong reason now passes with a warning. The tighter `maxLength` is still missed. These repositories now count as tuned, so only the first-run table says something about other repositories.
+
 ## What this does not show
 
 - The fixes were written using these same repositories, so 95% is a tuned result. It cannot predict precision on other repositories.
