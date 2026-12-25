@@ -100,6 +100,7 @@ The built-in `archtour:recommended` pack provides day-one value across Docker Co
 | `no-api-route-removed` | `api.route_removed` | `soft` | `true` | API route was removed. |
 | `no-api-param-required-added` | `api.param_required_added` | `warn` | `true` | New required parameter added to API route. |
 | `no-api-request-required-added` | `api.request_required_added` | `warn` | `true` | New required body property added to API route. |
+| `api-request-limit-tightened` | `api.request_limit_tightened` | `warn` | `true` | An existing OpenAPI or Swagger request field has tighter bounds, fewer enum choices, newly forbidden extra properties, or a changed pattern or format. Compares up to about 1,000 fields per request schema, shallow fields first. |
 | `no-api-security-removed` | `api.security_removed` | `hard` | `false` | Security requirement removed from existing API route. |
 | `api-new-route-public` | `api.route_public` | `warn` | `true` | New API route was defined without security (public route). |
 | `service-dependency-added` | `service.dependency_added` | `advisory` | `true` | New service dependency added. |

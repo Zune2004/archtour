@@ -215,18 +215,18 @@ rules:
   }
 });
 
-// 3. Each built-in rule fires on a minimal base/head pair (15 rules!)
-test("each of the 15 built-in rules in archtour:recommended fires on a minimal base/head pair", () => {
+// 3. Core built-in rules fire on minimal base/head pairs
+test("each of the 16 core built-in rules in archtour:recommended fires on a minimal base/head pair", () => {
   const rules = RECOMMENDED_RULES;
-  // The pack grows as formats are added (SQL, Kubernetes, ...): check the 15 core rules are all present and every id is unique.
+  // The pack grows as formats are added (SQL, Kubernetes, ...): check the 16 core rules are all present and every id is unique.
   const CORE_IDS = ["no-privileged-containers", "no-docker-socket-mount", "no-host-network", "no-all-interfaces-port-binding",
     "no-external-registry", "service-image-changed", "no-db-model-removed", "no-db-field-removed", "db-field-type-changed",
     "db-field-made-required", "no-api-route-removed", "no-api-param-required-added", "no-api-request-required-added",
-    "no-api-security-removed", "service-dependency-added"];
+    "no-api-security-removed", "service-dependency-added", "api-request-limit-tightened"];
   const ids = rules.map((r) => r.id);
   assert.equal(new Set(ids).size, ids.length, "rule ids must be unique");
   for (const id of CORE_IDS) assert.ok(ids.includes(id), `core rule ${id} missing`);
-  assert.ok(rules.length >= 15, `Expected at least the 15 core rules, got ${rules.length}`);
+  assert.ok(rules.length >= 16, `Expected at least the 16 core rules, got ${rules.length}`);
 
   // Helper to extract, diff, and evaluate recommended rules
   function checkPair(baseFiles, headFiles) {
@@ -379,6 +379,20 @@ test("each of the 15 built-in rules in archtour:recommended fires on a minimal b
     const f = findings.find(x => x.ruleId === "no-api-request-required-added");
     assert.ok(f, "no-api-request-required-added did not fire");
     assert.equal(f.level, "warn");
+  }
+
+  {
+    const spec = schema => JSON.stringify({ openapi: "3.1.0", paths: {
+      "/items": { post: { requestBody: { content: { "application/json": { schema } } } } }
+    } });
+    const { findings } = checkPair(
+      [{ path: "openapi.json", content: spec({}) }],
+      [{ path: "openapi.json", content: spec({ maxItems: 3 }) }]
+    );
+    const finding = findings.find(x => x.ruleId === "api-request-limit-tightened");
+    assert.equal(finding?.level, "warn");
+    assert.equal(finding?.message,
+      "POST /items request field body: maxItems tightened from unset to 3. Keep accepting requests that met the previous constraints.");
   }
 
   // 14. no-api-security-removed

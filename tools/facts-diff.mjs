@@ -1,3 +1,4 @@
+import { diffRequestLimits } from "./facts-openapi-limits.mjs";
 import { diffSqlFacts, isSqlMigrationCandidate } from "./facts-sql.mjs";
 
 import { diffGraphQL, isGraphQLFile } from "./facts-graphql.mjs";
@@ -38,6 +39,7 @@ export const CHANGE_ONLY_EVENTS = [
   "service.image_changed",
   "sql.type_narrowed",
   "sql.not_null_without_default",
+  "api.request_limit_tightened",
   "proto.field_number_changed"
 ];
 
@@ -236,6 +238,8 @@ function diffEntityLayer(baseEntities, headEntities, {
   events, isTruncated, isFromFileWithParseError, renamed, removedModelKeys,
   baseModelNames, baseModelsByName, baseModelsByFile, baseRouteFiles, headRouteFiles, headSpecFiles
 }) {
+  const requestLimitCache = new WeakMap();
+
   // 1. Added Entities (only when not truncated)
   if (!isTruncated) {
     for (const [id, headEnt] of headEntities.entries()) {
@@ -868,6 +872,8 @@ function diffEntityLayer(baseEntities, headEntities, {
           });
         }
       }
+
+      diffRequestLimits(baseEnt, headEnt, id, source, events, requestLimitCache);
 
       // api.security_removed
       if (bAttrs.security && !hAttrs.security) {

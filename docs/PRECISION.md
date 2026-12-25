@@ -40,7 +40,7 @@ So of 44 harmful commits in the sample the check blocked 36, warned about 4 and 
 - False blocks: a `LATEST.sql` snapshot read as an edited step (3), a goose step that only got a new label (3), a SQLite table rebuild that renames first (1), a table created and dropped by two new steps of the same change (1).
 - Missed: a CHECK, a foreign key and a unique index that existing rows can violate (3), and a tighter `maxLength` on a request field in OpenAPI (1).
 
-After the fixes the same 110 commits give no false SQL block, and the three constraint cases give the new warning `sql-constraint-on-existing-rows`. No correct block was lost; one commit that was blocked for a wrong reason now passes with a warning. The tighter `maxLength` is still missed. These repositories now count as tuned, so only the first-run table says something about other repositories.
+After the fixes the same 110 commits give no false SQL block, and the three constraint cases give the new warning `sql-constraint-on-existing-rows`. No correct block was lost; one commit that was blocked for a wrong reason now passes with a warning. The tighter `maxLength` now gives the warning `api-request-limit-tightened`, and that rule fires on no other commit of the 110. These repositories now count as tuned, so only the first-run table says something about other repositories.
 
 ## What this does not show
 

@@ -1459,6 +1459,9 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
 // Logical target of a finding: the entity without its kind prefix, case-insensitive
 // ("db.field:User.name" and "db.column:user.name" are both "user.name").
 function findingTarget(f) {
+  if (f.event?.type === "api.request_limit_tightened") {
+    return JSON.stringify([f.event.entityId, f.event.fieldPath]);
+  }
   const raw = f.event?.entityId || (typeof f.event?.before === "string" ? f.event.before : "");
   if (!raw) return "";
   const colon = raw.indexOf(":");

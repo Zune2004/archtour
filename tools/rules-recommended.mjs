@@ -141,6 +141,14 @@ const BASE_RECOMMENDED_RULES = [
     docs: "https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#3-built-in-pack-archtourrecommended"
   },
   {
+    id: "api-request-limit-tightened",
+    on: "api.request_limit_tightened",
+    level: "warn",
+    adjustable: true,
+    owners: [],
+    docs: "https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#3-built-in-pack-archtourrecommended"
+  },
+  {
     id: "no-api-security-removed",
     on: "api.security_removed",
     level: "hard",

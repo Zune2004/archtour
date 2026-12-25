@@ -11,6 +11,7 @@ export function isTruthyFlag(v, compose = false) {
   const flag = resolved.toLowerCase();
   return flag === "true" || flag === "yes" || flag === "on" || flag === "y";
 }
+import { createRequestLimitCollector } from "./facts-openapi-limits.mjs";
 import { parseSqlFacts, isSqlMigrationCandidate } from "./facts-sql.mjs";
 import { parseK8sFacts, isK8sManifest } from "./facts-k8s.mjs";
 import { isGraphQLFile, parseGraphQLFacts } from "./facts-graphql.mjs";
@@ -586,28 +587,33 @@ function parseComposeFacts(filePath, content, getStableId, entities, relations, 
   }
 }
 
-function resolveOpenApiRef(doc, node) {
-  const visited = new Set();
-  while (node && typeof node === "object" && Object.hasOwn(node, "$ref")) {
-    const ref = node.$ref;
-    if (typeof ref !== "string" || !ref.startsWith("#/") || visited.has(node)) return undefined;
-    visited.add(node);
+function resolveOpenApiPointer(doc, ref) {
+  if (typeof ref !== "string" || !ref.startsWith("#/")) return undefined;
+  let pointer;
+  try {
+    pointer = decodeURIComponent(ref.slice(2));
+  } catch {
+    return undefined;
+  }
 
-    let pointer;
-    try {
-      pointer = decodeURIComponent(ref.slice(2));
-    } catch {
+  let node = doc;
+  for (const segment of pointer.split("/")) {
+    const key = segment.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (key === "__proto__" || !node || typeof node !== "object" || !Object.hasOwn(node, key)) {
       return undefined;
     }
+    node = node[key];
+  }
+  return node;
+}
 
-    node = doc;
-    for (const segment of pointer.split("/")) {
-      const key = segment.replace(/~1/g, "/").replace(/~0/g, "~");
-      if (key === "__proto__" || !node || typeof node !== "object" || !Object.hasOwn(node, key)) {
-        return undefined;
-      }
-      node = node[key];
-    }
+function resolveOpenApiRef(doc, node, schemaSiblings = false) {
+  const visited = new Set();
+  while (node && typeof node === "object" && Object.hasOwn(node, "$ref")) {
+    if (schemaSiblings && Object.keys(node).length > 1) break;
+    if (visited.has(node)) return undefined;
+    visited.add(node);
+    node = resolveOpenApiPointer(doc, node.$ref);
   }
   return node;
 }
@@ -645,6 +651,7 @@ function parseOpenApiFacts(filePath, content, getStableId, entities, relations, 
   const hasSecurity = (list) => Array.isArray(list) && list.length > 0 &&
     !list.some(req => req && typeof req === "object" && !Array.isArray(req) && Object.keys(req).length === 0);
   const globalSecurity = hasSecurity(doc.security);
+  const requestLimits = createRequestLimitCollector(doc, resolveOpenApiRef, resolveOpenApiPointer);
   const lines = typeof content === "string" ? content.split(/\r?\n/) : [];
 
   for (const [pathStr, rawPathItem] of Object.entries(doc.paths)) {
@@ -682,7 +689,7 @@ function parseOpenApiFacts(filePath, content, getStableId, entities, relations, 
         if (p && typeof p === "object" && p.name) {
           const pName = String(p.name);
           const location = typeof p.in === "string" ? p.in : "";
-          paramsByKey.set(`${location}\u0000${pName}`, { name: pName, in: location, required: p.required === true || location === "path" });
+          paramsByKey.set(`${location}\u0000${pName}`, { name: pName, in: location, required: p.required === true || location === "path", parameter: p });
         }
       }
       const requiredParams = [];
@@ -748,6 +755,7 @@ function parseOpenApiFacts(filePath, content, getStableId, entities, relations, 
           requiredParamKeys,
           requestRequired: [...requestRequired],
           requestBodyRequired: requestBody?.required === true,
+          requestLimits: requestLimits(requestBody, paramsByKey.values()),
           security
         }
       });

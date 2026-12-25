@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Report edits to non-template files or files over the size cap already skipped in base as advisory `file-not-checked`, subject to the base policy. Edits to files skipped as Helm templates still block by default.
 
 ### Fixed: dangerous changes that passed
+- Warn when an existing OpenAPI or Swagger request field gains tighter validation limits or changes its pattern or format.
 - Compose resolves interpolated ports, privileged mode, host networking, capabilities and volumes, including nested defaults.
 - A malformed OpenAPI JSON file is handed to the facts parser instead of dropped by discovery, so it reports `parse-error-head` or the base `file-not-checked` coverage notice instead of looking like removed routes.
 - A base file with a recorded parse error no longer counts as checked when it is a member of a GraphQL folder, so the base coverage `file-not-checked` notice is emitted.
