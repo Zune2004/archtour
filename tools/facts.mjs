@@ -747,6 +747,7 @@ function parseOpenApiFacts(filePath, content, getStableId, entities, relations, 
           requiredParams,
           requiredParamKeys,
           requestRequired: [...requestRequired],
+          requestBodyRequired: requestBody?.required === true,
           security
         }
       });

@@ -355,27 +355,31 @@ export function isSqlMigrationCandidate(relPath = "", fullPath = "", filename = 
 /**
  * Helper to split elements inside parentheses by comma, respecting nested parens & quotes.
  */
-function splitByComma(str) {
+function splitByComma(str, { bracketIdentifiers = false } = {}) {
   const parts = [];
   let depth = 0;
-  let inSingle = false;
-  let inDouble = false;
-  let inBacktick = false;
+  let quote = null;
   let start = 0;
 
   for (let i = 0; i < str.length; i++) {
     const ch = str[i];
-    if (ch === "'" && !inDouble && !inBacktick) inSingle = !inSingle;
-    else if (ch === '"' && !inSingle && !inBacktick) inDouble = !inDouble;
-    else if (ch === '`' && !inSingle && !inDouble) inBacktick = !inBacktick;
-    else if (!inSingle && !inDouble && !inBacktick) {
-      if (ch === "(") depth++;
-      else if (ch === ")") depth--;
-      else if (ch === "," && depth === 0) {
-        const item = str.slice(start, i).trim();
-        if (item) parts.push(item);
-        start = i + 1;
+    if (quote !== null) {
+      if (ch === quote) {
+        if (str[i + 1] === quote) i++;
+        else if (quote === "]" || str[i - 1] !== "\\") quote = null;
       }
+    } else if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+    } else if (bracketIdentifiers && ch === "[") {
+      quote = "]";
+    } else if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+    } else if (ch === "," && depth === 0) {
+      const item = str.slice(start, i).trim();
+      if (item) parts.push(item);
+      start = i + 1;
     }
   }
   const last = str.slice(start).trim();
@@ -988,10 +992,18 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
       continue;
     }
 
+    const dropViewMatch = text.match(/^\s*DROP\s+(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+EXISTS\s+)?([\s\S]+?)(?:\s+(?:CASCADE|RESTRICT))?\s*$/i);
+    if (dropViewMatch) {
+      for (const name of splitByComma(dropViewMatch[1], { bracketIdentifiers: true })) {
+        views.delete(cleanIdentifier(name).toLowerCase());
+      }
+      continue;
+    }
+
     // 2. DROP TABLE
-    const dropTableMatch = text.match(/^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([\s\S]+?)(?:CASCADE|RESTRICT)?\s*$/i);
+    const dropTableMatch = text.match(/^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([\s\S]+?)(?:\s+(?:CASCADE|RESTRICT))?\s*$/i);
     if (dropTableMatch) {
-      const rawTables = dropTableMatch[1].split(",");
+      const rawTables = splitByComma(dropTableMatch[1], { bracketIdentifiers: true });
       for (const rt of rawTables) {
         const tName = cleanIdentifier(rt);
         if (!tName) continue;
@@ -1077,7 +1089,7 @@ export function parseSqlFacts(filePath, content, getStableId, entities, relation
     // TRUNCATE
     const truncateMatch = text.match(/^\s*TRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?([\s\S]+?)(?:\s+(?:RESTART|CONTINUE)\s+IDENTITY)?(?:\s+(?:CASCADE|RESTRICT))?\s*$/i);
     if (truncateMatch) {
-      const rawTables = truncateMatch[1].split(",");
+      const rawTables = splitByComma(truncateMatch[1], { bracketIdentifiers: true });
       for (const rt of rawTables) {
         const tName = cleanIdentifier(rt);
         if (!tName) continue;

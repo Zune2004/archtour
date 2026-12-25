@@ -840,6 +840,19 @@ function diffEntityLayer(baseEntities, headEntities, {
         });
       }
 
+      // Legacy snapshots did not record whether the body itself was required.
+      if (bAttrs.requestBodyRequired === false && hAttrs.requestBodyRequired === true) {
+        events.push({
+          type: "api.request_required_added",
+          entityId: id,
+          kind: "api.route",
+          before: false,
+          after: true,
+          source,
+          message: `API route '${headEnt.name}' made its request body required`
+        });
+      }
+
       // api.request_required_added
       const bReq = Array.isArray(bAttrs.requestRequired) ? bAttrs.requestRequired : [];
       const hReq = Array.isArray(hAttrs.requestRequired) ? hAttrs.requestRequired : [];
