@@ -10,6 +10,14 @@ try {
   const pkg = JSON.parse(fs.readFileSync(path.join(TOOLS_DIR, "..", "package.json"), "utf8"));
   if (pkg.version) CACHE_VERSION = pkg.version;
 } catch {}
+// Facts also change when the code that extracts them changes without a new package version.
+try {
+  const code = crypto.createHash("sha1");
+  for (const file of fs.readdirSync(TOOLS_DIR).filter(f => f.endsWith(".mjs")).sort()) {
+    code.update(`${file}\0`).update(fs.readFileSync(path.join(TOOLS_DIR, file)));
+  }
+  CACHE_VERSION += `+${code.digest("hex").slice(0, 12)}`;
+} catch {}
 
 export { CACHE_VERSION };
 
