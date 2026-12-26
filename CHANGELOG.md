@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-28
+
 ### Upgrading
 
 - An old baseline can undercount issues the current check recognizes. If the current count is above the recorded
