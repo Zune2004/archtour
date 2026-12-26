@@ -701,6 +701,7 @@ export function loadExceptionsFile(filePath, opts = {}) {
  * - Expired exception adds an exception-expired finding (level warn).
  */
 export function applyExceptions(findings = [], exceptions = [], warnings = []) {
+  const coveredOperations = new WeakMap();
   for (const ex of exceptions) {
     if (ex.expired) {
       findings.push({
@@ -726,7 +727,10 @@ export function applyExceptions(findings = [], exceptions = [], warnings = []) {
 
       const entityId = f.event?.entityId || "";
       const entityName = (typeof f.event?.after === "string" ? f.event.after : typeof f.event?.before === "string" ? f.event.before : "") || entityId.replace(/^[^:]+:/, "");
-      if (ex.target !== "*" && !matchGlob(entityId, ex.target) && !matchGlob(entityName, ex.target)) continue;
+      const operations = f.affectedOperations || [{ entityId, name: entityName }];
+      const covered = operations.filter(({ entityId, name }) =>
+        ex.target === "*" || matchGlob(entityId, ex.target) || matchGlob(name, ex.target));
+      if (covered.length === 0) continue;
 
       const files = [f.source, ...(f.sources || [])]
         .filter(source => source?.file)
@@ -735,6 +739,13 @@ export function applyExceptions(findings = [], exceptions = [], warnings = []) {
         if (files.length === 0 || !files.every(file => matchGlob(file, ex.fileGlob))) continue;
       } else {
         for (const file of files) coveredFiles.add(file);
+      }
+
+      if (covered.length < operations.length) {
+        if (!coveredOperations.has(f)) coveredOperations.set(f, new Set());
+        const targets = coveredOperations.get(f);
+        for (const { name } of covered) targets.add(name);
+        if (targets.size < operations.length) continue;
       }
 
       f.excepted = true;
@@ -941,13 +952,45 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
   const now = opts.now ? new Date(opts.now) : new Date();
   const todayStr = now.toISOString().slice(0, 10);
 
-  for (const ev of events) {
-    const headEnt = headEntities.get(ev.entityId);
-    const baseEnt = baseEntities.get(ev.entityId);
-    const file = ev.source?.file;
-    const key = entityFileKey(ev.entityId, file);
-    const entity = (file && (headEntitiesByFile.get(key) || baseEntitiesByFile.get(key))) || headEnt || baseEnt;
+  function entityFor(id, file) {
+    const key = entityFileKey(id, file);
+    return (file && (headEntitiesByFile.get(key) || baseEntitiesByFile.get(key))) ||
+      headEntities.get(id) || baseEntities.get(id);
+  }
 
+  function matchesWhere(where, ev, entity, name) {
+    return Object.entries(where).every(([key, pattern]) => {
+      let val;
+      if (key === "name") {
+        val = name ?? entity?.name ?? (typeof ev.after === "string" ? ev.after : typeof ev.before === "string" ? ev.before : (ev.entityId ? ev.entityId.replace(/^[^:]+:/, "") : undefined));
+      } else if (key === "file" || key === "source") {
+        val = ev.source?.file || entity?.source?.file;
+      } else if (key === "kind") {
+        val = ev.kind || entity?.kind;
+      } else if (key === "environment") {
+        val = entity?.attrs?.environment;
+      } else if (entity?.attrs && key in entity.attrs) {
+        val = entity.attrs[key];
+      } else if (key in ev) {
+        val = ev[key];
+      } else if (ev.after && typeof ev.after === "object" && key in ev.after) {
+        val = ev.after[key];
+      }
+
+      const patterns = Array.isArray(pattern) ? pattern : [pattern];
+      return patterns.some(p => {
+        // Negation matches undefined as well as values outside the excluded glob.
+        if (typeof p === "string" && p.startsWith("!")) {
+          return val === undefined || !matchGlob(val, p.slice(1));
+        }
+        return val !== undefined && matchGlob(val, p);
+      });
+    });
+  }
+
+  for (const ev of events) {
+    const file = ev.source?.file;
+    const entity = entityFor(ev.entityId, file);
     if (entity?.attrs?.explicitSecurityOnly && !isExplicitPodSecurityEvent(ev)) continue;
 
     for (const rule of rules) {
@@ -956,44 +999,15 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
       const onList = Array.isArray(rule.on) ? rule.on : [rule.on];
       if (!onList.includes(ev.type)) continue;
 
+      let affectedOperations = ev.affectedOperations;
       if (rule.where && typeof rule.where === "object") {
-        let matched = true;
-        for (const [key, pattern] of Object.entries(rule.where)) {
-          let val = undefined;
-          if (key === "name") {
-            val = entity?.name ?? (typeof ev.after === "string" ? ev.after : typeof ev.before === "string" ? ev.before : (ev.entityId ? ev.entityId.replace(/^[^:]+:/, "") : undefined));
-          } else if (key === "file" || key === "source") {
-            val = ev.source?.file || entity?.source?.file;
-          } else if (key === "kind") {
-            val = ev.kind || entity?.kind;
-          } else if (key === "environment") {
-            // Support environment attribute on services (e.g. "dev", "!dev")
-            val = entity?.attrs?.environment;
-          } else if (entity?.attrs && key in entity.attrs) {
-            val = entity.attrs[key];
-          } else if (ev && key in ev) {
-            val = ev[key];
-          } else if (ev.after && typeof ev.after === "object" && key in ev.after) {
-            val = ev.after[key];
-          }
-
-          const patterns = Array.isArray(pattern) ? pattern : [pattern];
-          const patternMatched = patterns.some(p => {
-            // Support negation patterns like "!dev" - matches when value is NOT dev
-            if (typeof p === "string" && p.startsWith("!")) {
-              const negatedPattern = p.slice(1);
-              // Match if value is undefined OR doesn't match the negated pattern
-              return val === undefined || !matchGlob(val, negatedPattern);
-            }
-            // Regular pattern: value must match (undefined doesn't match)
-            return val !== undefined && matchGlob(val, p);
-          });
-          if (!patternMatched) {
-            matched = false;
-            break;
-          }
+        if (affectedOperations) {
+          affectedOperations = affectedOperations.filter(({ entityId, name }) =>
+            matchesWhere(rule.where, ev, entityFor(entityId, file), name));
+          if (affectedOperations.length === 0) continue;
+        } else if (!matchesWhere(rule.where, ev, entity)) {
+          continue;
         }
-        if (!matched) continue;
       }
 
       let level = rule.level;
@@ -1015,6 +1029,7 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
         ruleId: rule.id,
         level,
         event: ev,
+        ...(affectedOperations && { affectedOperations }),
         message: msg,
         detail: eventDetail,
         owners: Array.isArray(rule.owners) ? [...rule.owners] : (rule.owners ? [rule.owners] : []),
@@ -1459,8 +1474,14 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
 // Logical target of a finding: the entity without its kind prefix, case-insensitive
 // ("db.field:User.name" and "db.column:user.name" are both "user.name").
 function findingTarget(f) {
+  if (f.event?.type === "api.request_limit_comparison_incomplete") {
+    return f.event.entityId;
+  }
   if (f.event?.type === "api.request_limit_tightened") {
-    return JSON.stringify([f.event.entityId, f.event.fieldPath]);
+    const { schemaRef, schemaFieldPath, source, entityId, fieldPath } = f.event;
+    return schemaRef
+      ? JSON.stringify([source.file, schemaRef, schemaFieldPath])
+      : JSON.stringify([entityId, fieldPath]);
   }
   const raw = f.event?.entityId || (typeof f.event?.before === "string" ? f.event.before : "");
   if (!raw) return "";

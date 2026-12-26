@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { extractFacts } from "../tools/facts.mjs";
 import { diffFacts } from "../tools/facts-diff.mjs";
-import { evaluateRules, getExitCode } from "../tools/rules.mjs";
+import { applyExceptions, evaluateRules, getExitCode } from "../tools/rules.mjs";
 import { RECOMMENDED_RULES } from "../tools/rules-recommended.mjs";
 
 const eventType = "api.request_limit_tightened";
@@ -87,7 +87,7 @@ for (const [bound, exclusive, tighter, looser] of [
 }
 
 for (const [keyword, first, second] of [
-  ["pattern", "^a", "b$"], ["format", "email", "uri"]
+  ["format", "email", "uri"]
 ]) {
   test(keyword + " additions and replacements say changed", () => {
     const initial = { [keyword]: first };
@@ -100,6 +100,18 @@ for (const [keyword, first, second] of [
       '" to "' + second + '". Keep accepting requests that met the previous constraints.');
   });
 }
+
+test("a loosened pattern is reported as a possible compatibility change", () => {
+  const initial = field({ pattern: "^abc$" });
+  const replacement = field({ pattern: "^a" });
+  assertChanges(field({}), initial, [change("body.value", { pattern: null }, { pattern: "^abc$" })]);
+  assertChanges(initial, replacement, [change("body.value", { pattern: "^abc$" }, { pattern: "^a" })]);
+  assertChanges(initial, field({}), []);
+  assert.deepEqual(compare(initial, replacement).findings.map(({ level, message }) => ({ level, message })), [{
+    level: "warn",
+    message: 'POST /orders request field body.value: pattern changed: values that were accepted may now be refused (from "^abc$" to "^a"). Keep accepting requests that met the previous constraints.'
+  }]);
+});
 
 test("additionalProperties warns only when allowed properties become forbidden", () => {
   for (const allowed of [{}, { additionalProperties: true }, { additionalProperties: { type: "string" } }]) {
@@ -169,9 +181,12 @@ test("parameters follow references, overrides and content schemas", () => {
     }
   });
   assertChanges(spec(20, 10), spec(20, 5), []);
-  assertChanges(spec(20, 10), spec(12, 5), [
-    change("header.q.value", { maxLength: 20 }, { maxLength: 12 }),
-    change("query.q", { maxLength: 20 }, { maxLength: 12 })
+  const { events, findings } = compare(spec(20, 10), spec(12, 5));
+  assert.deepEqual(events.map(({ fieldPath, before, after }) => change(fieldPath, before, after)), [
+    change("header.q.value", { maxLength: 20 }, { maxLength: 12 })
+  ]);
+  assert.deepEqual(findings.map(finding => finding.message), [
+    "Request schema #/components/schemas/Value (POST /orders): maxLength tightened from 20 to 12. Keep accepting requests that met the previous constraints."
   ]);
 });
 
@@ -230,7 +245,7 @@ test("cyclic references terminate while reachable constraints are compared", () 
   assertChanges(alias(32), alias(16), []);
 });
 
-test("one shared recursive schema yields one warning per affected operation for 500 operations", () => {
+test("one shared recursive schema folds 500 operations into one finding", () => {
   const spec = maxLength => ({
     openapi: "3.1.0",
     paths: Object.fromEntries(Array.from({ length: 500 }, (_, index) =>
@@ -238,10 +253,52 @@ test("one shared recursive schema yields one warning per affected operation for 
     ...components({ Value: object({ value: { maxLength }, next: component() }) })
   });
   const { events, findings } = compare(spec(32), spec(16));
-  assert.equal(findings.filter(finding => finding.ruleId === ruleId).length, 500);
-  assert.deepEqual(events.map(({ entityId, fieldPath, before, after }) => [entityId, fieldPath, before, after]),
-    Array.from({ length: 500 }, (_, index) =>
-      ["api.route:POST /orders/" + index, "body.value", { maxLength: 32 }, { maxLength: 16 }]));
+  assert.equal(events.length, 1);
+  assert.deepEqual(findings.map(({ ruleId, level, message }) => ({ ruleId, level, message })), [{
+    ruleId, level: "warn",
+    message: "Request schema #/components/schemas/Value field .value (POST /orders/0, POST /orders/1, POST /orders/2 and 497 more): maxLength tightened from 32 to 16. Keep accepting requests that met the previous constraints."
+  }]);
+});
+
+test("mutually recursive refs fold repeated paths and keep changed fields and inline findings separate", () => {
+  const names = Array.from({ length: 8 }, (_, index) => "S" + index);
+  const spec = maxLength => document(body(object({ shared: component("S0"), inline: { maxLength } })), {
+    ...components(Object.fromEntries(names.map((name, index) => [name, object({
+      ...(index === 4 && { first: { maxLength }, second: { maxLength } }),
+      ...(index + 1 < names.length && { next: component(names[index + 1]) }),
+      ...(index + 2 < names.length && { skip: component(names[index + 2]) }),
+      ...(index > 0 && { back: component(names[index - 1]) })
+    })])))
+  });
+  const { findings } = compare(spec(32), spec(16));
+  const detail = ": maxLength tightened from 32 to 16. Keep accepting requests that met the previous constraints.";
+  assert.deepEqual(findings.map(finding => finding.message).sort(), [
+    "POST /orders request field body.inline" + detail,
+    "Request schema #/components/schemas/S4 field .first (POST /orders)" + detail,
+    "Request schema #/components/schemas/S4 field .second (POST /orders)" + detail
+  ]);
+});
+
+test("grouped request findings still honor operation filters and scoped exceptions", () => {
+  const spec = maxLength => document({}, {
+    paths: { "/first": { post: body(component()) }, "/second": { post: body(component()) } },
+    ...components({ Value: { maxLength } })
+  });
+  const base = facts(spec(32));
+  const head = facts(spec(16));
+  const diff = diffFacts(base, head);
+  const rule = RECOMMENDED_RULES.find(rule => rule.id === ruleId);
+  const filtered = evaluateRules([{ ...rule, where: { name: "POST /second" } }], diff, base, head).findings;
+  assert.deepEqual(filtered.map(finding => finding.message), [
+    "Request schema #/components/schemas/Value (POST /first, POST /second): maxLength tightened from 32 to 16. Keep accepting requests that met the previous constraints."
+  ]);
+
+  const { findings } = evaluateRules([rule], diff, base, head);
+  const exception = target => ({ rule: ruleId, target, fileGlob: "openapi.json" });
+  applyExceptions(findings, [exception("POST /first")]);
+  assert.deepEqual(findings.map(finding => Boolean(finding.excepted)), [false]);
+  applyExceptions(findings, [exception("POST /first"), exception("POST /second")]);
+  assert.deepEqual(findings.map(finding => Boolean(finding.excepted)), [true]);
 });
 
 test("fields with identical changes stay separate findings", () => {
@@ -252,15 +309,55 @@ test("fields with identical changes stay separate findings", () => {
   ]);
 });
 
+test("different named schemas at the same request path stay separate across media types", () => {
+  const spec = maxLength => document({ requestBody: { content: {
+    ...json(component("Value")),
+    "application/xml": { schema: component("Other") }
+  } } }, components({ Value: { maxLength }, Other: { maxLength } }));
+  const { findings } = compare(spec(32), spec(16));
+  const detail = " (POST /orders): maxLength tightened from 32 to 16. Keep accepting requests that met the previous constraints.";
+  assert.deepEqual(findings.map(finding => finding.message), [
+    "Request schema #/components/schemas/Value" + detail,
+    "Request schema #/components/schemas/Other" + detail
+  ]);
+});
+
 test("OpenAPI 3.1 applies schema keywords next to a reference", () => {
   const spec = maxLength => document(body(object({ value: { ...component(), maxLength } })),
     components({ Value: { maxLength: 50 } }));
   assertChanges(spec(80), spec(32), [change("body.value", { maxLength: 50 }, { maxLength: 32 })]);
 });
 
-test("schemas that all refer to each other stay fast and still compare the shallow fields", { timeout: 20_000 }, () => {
+test("a changed file with capped walks warns once and still compares shallow fields", { timeout: 20_000 }, () => {
   const names = Array.from({ length: 30 }, (_, index) => "S" + index);
-  const spec = maxLength => document(body(component("S0")), components(Object.fromEntries(names.map(name => [name,
-    object({ ...(name === "S0" && { text: { type: "string", maxLength } }), ...Object.fromEntries(names.map(other => [other, component(other)])) })]))));
-  assert.ok(compare(spec(32), spec(16)).events.some(event => event.fieldPath === "body.text"));
+  const spec = (maxLength, description) => document({}, {
+    info: { description },
+    paths: { "/orders": { post: body(component("S0")), put: body(component("S0")) } },
+    ...components(Object.fromEntries(names.map(name => [name,
+      object({ ...(name === "S0" && { text: { type: "string", maxLength } }),
+        ...Object.fromEntries(names.map(other => [other, component(other)])) })])))
+  });
+  const truncated = { ruleId: "api-request-limit-comparison-incomplete", level: "warn",
+    message: "The request body in 'openapi.json' was too large to compare fully (1,000-field limit). Review request constraints in this file manually." };
+  const warnings = (before, after) => compare(before, after).findings.map(({ ruleId, level, message }) =>
+    ({ ruleId, level, message }));
+  assert.deepEqual(warnings(spec(32), spec(16)).sort((a, b) => a.ruleId.localeCompare(b.ruleId)), [
+    truncated, { ruleId, level: "warn",
+      message: "Request schema #/components/schemas/S0 field .text (POST /orders, PUT /orders): maxLength tightened from 32 to 16. Keep accepting requests that met the previous constraints." }
+  ]);
+  assert.deepEqual(warnings(spec(32, "old"), spec(32, "new")), [truncated]);
+  assert.deepEqual(warnings(spec(32), spec(32)), []);
+  const belowCap = count => document(body(object(Object.fromEntries(
+    Array.from({ length: 999 }, (_, index) => ["p" + index, { description: String(count) }])))));
+  assert.deepEqual(warnings(belowCap(1), belowCap(2)), []);
+});
+
+test("type, oneOf, nullable, multipleOf and uniqueItems are outside request limit coverage", () => {
+  for (const [before, after] of [
+    [{ type: ["string", "number"] }, { type: "string" }],
+    [{ oneOf: [{ type: "string" }, { type: "number" }] }, { oneOf: [{ type: "string" }] }],
+    [{ nullable: true }, {}],
+    [{ multipleOf: 2 }, { multipleOf: 4 }],
+    [{ uniqueItems: false }, { uniqueItems: true }]
+  ]) assertChanges(field(before), field(after), []);
 });

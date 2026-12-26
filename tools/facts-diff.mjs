@@ -1,4 +1,4 @@
-import { diffRequestLimits } from "./facts-openapi-limits.mjs";
+import { createRequestLimitDiff, reportIncompleteRequestLimits } from "./facts-openapi-limits.mjs";
 import { diffSqlFacts, isSqlMigrationCandidate } from "./facts-sql.mjs";
 
 import { diffGraphQL, isGraphQLFile } from "./facts-graphql.mjs";
@@ -236,10 +236,8 @@ function indexRouteFiles(entities) {
 
 function diffEntityLayer(baseEntities, headEntities, {
   events, isTruncated, isFromFileWithParseError, renamed, removedModelKeys,
-  baseModelNames, baseModelsByName, baseModelsByFile, baseRouteFiles, headRouteFiles, headSpecFiles
+  baseModelNames, baseModelsByName, baseModelsByFile, baseRouteFiles, headRouteFiles, headSpecFiles, requestLimitDiff
 }) {
-  const requestLimitCache = new WeakMap();
-
   // 1. Added Entities (only when not truncated)
   if (!isTruncated) {
     for (const [id, headEnt] of headEntities.entries()) {
@@ -873,7 +871,7 @@ function diffEntityLayer(baseEntities, headEntities, {
         }
       }
 
-      diffRequestLimits(baseEnt, headEnt, id, source, events, requestLimitCache);
+      requestLimitDiff.compare(baseEnt, headEnt, id, source);
 
       // api.security_removed
       if (bAttrs.security && !hAttrs.security) {
@@ -1198,12 +1196,16 @@ export function diffFacts(base = {}, head = {}) {
   const headRouteFiles = indexRouteFiles(headList);
   const headSpecFiles = new Set((head?.sources || []).filter(s => s.kind === "API").map(s => normPath(s.path)));
 
+  const requestLimitDiff = createRequestLimitDiff(events);
   for (const { base: baseLayer, head: headLayer } of layers) {
     diffEntityLayer(baseLayer, headLayer, {
       events, isTruncated, isFromFileWithParseError, renamed, removedModelKeys,
-      baseModelNames, baseModelsByName, baseModelsByFile, baseRouteFiles, headRouteFiles, headSpecFiles
+      baseModelNames, baseModelsByName, baseModelsByFile, baseRouteFiles, headRouteFiles, headSpecFiles, requestLimitDiff
     });
   }
+
+  requestLimitDiff.finish();
+  reportIncompleteRequestLimits(baseSources, head?.sources || [], events);
 
   // 4. Relations: service.dependency_added & service.dependency_removed
   const baseDepsByService = new Map();

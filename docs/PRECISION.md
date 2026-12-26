@@ -50,6 +50,9 @@ Known blind spots in SQL, silent today:
 
 Known false blocks in SQL: SQLite table rebuilds that change a column while copying, use `INSERT OR IGNORE`, or go through a temporary backup table.
 
+Known blind spots in `api-request-limit-tightened`: narrowing a request field's type, tightening `oneOf`,
+removing `nullable`, adding or tightening `multipleOf`, and enabling `uniqueItems` produce no warning from this rule.
+
 ## What this does not show
 
 - The fixes were written using these same repositories, so 95% is a tuned result. It cannot predict precision on other repositories.

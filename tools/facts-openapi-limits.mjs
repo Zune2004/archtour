@@ -7,7 +7,7 @@ const NUMBER_LIMITS = [
 ];
 const TEXT_LIMITS = ["format", "pattern"];
 // ponytail: schemas that refer to each other have exponentially many field paths. Shallow fields come first and the
-// rest is not compared; a field missing on one side is never reported. Compare per named schema if this proves too low.
+// rest is not compared. A field missing on one side is never reported.
 const MAX_FIELDS = 1000;
 
 function tighter(value, previous, upper) {
@@ -27,11 +27,20 @@ function enumValue(value) {
   return value;
 }
 
-function addConstraints(limits, schema, modern) {
+function addConstraints(limits, origins, schema, modern, owner) {
+  function set(key, value, combines = false) {
+    if (combines && Object.hasOwn(limits, key) &&
+        JSON.stringify(origins[key]) !== JSON.stringify(owner)) {
+      origins[key] = null;
+    } else {
+      origins[key] = owner;
+    }
+    limits[key] = value;
+  }
   for (const [key, upper] of SIZE_LIMITS) {
     const value = schema[key];
     if (Number.isInteger(value) && value >= 0 && (upper || value > 0) &&
-        tighter(value, limits[key], upper)) limits[key] = value;
+        tighter(value, limits[key], upper)) set(key, value);
   }
   for (const [key, exclusive, upper] of NUMBER_LIMITS) {
     const bounds = [];
@@ -42,24 +51,24 @@ function addConstraints(limits, schema, modern) {
       bounds.push({ value: schema[exclusive], exclusive: true });
     }
     for (const bound of bounds) {
-      if (tighterBound(bound, limits[key], upper)) limits[key] = bound;
+      if (tighterBound(bound, limits[key], upper)) set(key, bound);
     }
   }
   for (const key of TEXT_LIMITS) {
     if (typeof schema[key] === "string") {
-      const values = limits[key] ??= [];
-      if (!values.includes(schema[key])) values.push(schema[key]);
+      const values = limits[key] || [];
+      if (!values.includes(schema[key])) set(key, [...values, schema[key]], true);
     }
   }
-  if (schema.additionalProperties === false) limits.additionalProperties = false;
+  if (schema.additionalProperties === false) set("additionalProperties", false, true);
   if (Array.isArray(schema.enum)) {
     const values = new Map(schema.enum.map(value => {
       const normalized = enumValue(value);
       return [JSON.stringify(normalized), normalized];
     }));
-    limits.enum = limits.enum
+    set("enum", limits.enum
       ? limits.enum.filter(value => values.has(JSON.stringify(value)))
-      : [...values.keys()].sort().map(key => values.get(key));
+      : [...values.keys()].sort().map(key => values.get(key)), true);
   }
 }
 
@@ -67,27 +76,38 @@ function propertyPath(name) {
   return /^[A-Za-z_][\w-]*$/.test(name) ? "." + name : "[" + JSON.stringify(name) + "]";
 }
 
-export function createRequestLimitCollector(doc, resolveRef, resolvePointer) {
+export function createRequestLimitCollector(doc, resolvePointer) {
   const swagger = doc.swagger === "2.0";
   const modern = /^3\.[1-9]\d*\./.test(doc.openapi);
   const cache = new WeakMap();
+  const refCache = new Map();
 
   function collect(root) {
     const fields = {};
-    const queue = [[[root], "", new Set()]];
-    for (let i = 0; i < queue.length && i < MAX_FIELDS; i++) collectField(...queue[i], fields, queue);
-    return fields;
+    const origins = {};
+    const queue = [[[[root, null]], "", new Set()]];
+    for (let i = 0; i < queue.length && i < MAX_FIELDS; i++) {
+      collectField(...queue[i], fields, origins, queue);
+    }
+    return { fields, origins, truncated: queue.length > MAX_FIELDS };
   }
 
-  function collectField(schemas, path, active, fields, queue) {
+  function collectField(schemas, path, active, fields, origins, queue) {
     // allOf and reference siblings contribute jointly to the same field and its children.
     const pending = [...schemas];
     const seen = new Set();
     const children = new Map();
     const limits = {};
+    const owners = {};
     let exists = false;
+
+    function addChild(key, schema, owner) {
+      if (!children.has(key)) children.set(key, []);
+      children.get(key).push([schema, owner && [owner[0], owner[1] + key]]);
+    }
+
     while (pending.length) {
-      const schema = pending.pop();
+      const [schema, owner] = pending.pop();
       if (typeof schema === "boolean") {
         exists = true;
         continue;
@@ -95,47 +115,46 @@ export function createRequestLimitCollector(doc, resolveRef, resolvePointer) {
       if (!schema || typeof schema !== "object" || seen.has(schema) || active.has(schema)) continue;
       seen.add(schema);
       if (Object.hasOwn(schema, "$ref")) {
-        pending.push(resolvePointer(doc, schema.$ref));
+        pending.push([resolvePointer(doc, schema.$ref), [schema.$ref, ""]]);
         if (!modern || Object.keys(schema).length === 1) continue;
       }
       exists = true;
-      addConstraints(limits, schema, modern);
+      addConstraints(limits, owners, schema, modern, owner);
       if (Array.isArray(schema.allOf)) {
-        for (const member of schema.allOf) pending.push(member);
+        for (const member of schema.allOf) pending.push([member, owner]);
       }
       for (const [name, property] of Object.entries(schema.properties || {})) {
-        const key = propertyPath(name);
-        if (!children.has(key)) children.set(key, []);
-        children.get(key).push(property);
+        addChild(propertyPath(name), property, owner);
       }
-      if (schema.items !== undefined) {
-        if (!children.has("[]")) children.set("[]", []);
-        children.get("[]").push(schema.items);
-      }
+      if (schema.items !== undefined) addChild("[]", schema.items, owner);
     }
     if (!exists) return;
     for (const key of TEXT_LIMITS) limits[key]?.sort();
     fields[path] = limits;
+    if (Object.values(owners).some(Boolean)) origins[path] = owners;
     const above = new Set([...active, ...seen]);
     for (const [key, definitions] of children) queue.push([definitions, path + key, above]);
   }
 
-  function fieldsFor(raw) {
-    // Reuse the normalized field tree when many operations refer to the same schema.
-    const schema = resolveRef(doc, raw, modern);
-    if (schema == null) return null;
-    if (typeof schema !== "object") return typeof schema === "boolean" ? { "": {} } : null;
-    if (!cache.has(schema)) {
-      cache.set(schema, collect(schema));
-    }
-    return cache.get(schema);
+  function fieldsFor(schema) {
+    if (typeof schema === "boolean") return collect(schema);
+    if (!schema || typeof schema !== "object") return null;
+    // Simple reference wrappers are often distinct objects pointing at the same schema.
+    const bareRef = typeof schema.$ref === "string" && (!modern || Object.keys(schema).length === 1);
+    const bySchema = bareRef ? refCache : cache;
+    const key = bareRef ? schema.$ref : schema;
+    if (!bySchema.has(key)) bySchema.set(key, collect(schema));
+    return bySchema.get(key);
   }
 
   return function requestLimits(requestBody, parameters) {
     const variants = [];
     function add(prefix, media, schema) {
-      const fields = fieldsFor(schema);
-      if (fields && Object.hasOwn(fields, "")) variants.push([prefix, media, fields]);
+      const collected = fieldsFor(schema);
+      if (collected && Object.hasOwn(collected.fields, "")) {
+        const { fields, origins, truncated } = collected;
+        variants.push([prefix, media, fields, { origins, truncated }]);
+      }
     }
     function addContent(prefix, content) {
       for (const [media, entry] of Object.entries(content || {})) add(prefix, media, entry?.schema);
@@ -188,9 +207,10 @@ function compareLimits(before, after) {
 function describeChanges(changes) {
   const display = value => value === null ? "unset" : JSON.stringify(value);
   return changes.map(([oldKey, oldValue, newKey, newValue]) => {
-    const verb = TEXT_LIMITS.includes(newKey) ? "changed" : "tightened";
     const former = oldKey === newKey ? display(oldValue) : oldKey + " " + display(oldValue);
-    return newKey + " " + verb + " from " + former + " to " + display(newValue);
+    const values = "from " + former + " to " + display(newValue);
+    if (newKey === "pattern") return "pattern changed: values that were accepted may now be refused (" + values + ")";
+    return newKey + (newKey === "format" ? " changed " : " tightened ") + values;
   }).join("; ");
 }
 
@@ -209,40 +229,114 @@ function changedFields(oldFields, fields, cache) {
   return byHead.get(fields);
 }
 
-export function diffRequestLimits(base, head, entityId, source, events, cache) {
-  const previous = new Map((base.attrs?.requestLimits || []).map(([prefix, media, fields]) =>
-    [JSON.stringify([prefix, media]), fields]));
-  const byField = new Map();
-  for (const [prefix, media, fields] of head.attrs?.requestLimits || []) {
-    const oldFields = previous.get(JSON.stringify([prefix, media]));
-    if (!oldFields) continue;
-    for (const [suffix, changes] of changedFields(oldFields, fields, cache)) {
-      const fieldPath = prefix + suffix;
-      if (!byField.has(fieldPath)) byField.set(fieldPath, []);
-      byField.get(fieldPath).push([media || "parameter schema", changes]);
+function fieldEvent(entityId, source, fieldPath, variants) {
+  variants.sort(([a], [b]) => a.localeCompare(b));
+  const first = variants[0][1];
+  const uniform = variants.every(([, changes]) => JSON.stringify(changes) === JSON.stringify(first));
+  const side = (key, value) => {
+    const values = changes => Object.fromEntries(changes.map(change => [change[key], change[value]]));
+    return uniform ? values(first) : Object.fromEntries(variants.map(([media, changes]) => [media, values(changes)]));
+  };
+  const detail = uniform ? describeChanges(first) : variants.map(([media, changes]) =>
+    media + " (" + describeChanges(changes) + ")").join("; ");
+  const event = {
+    type: "api.request_limit_tightened",
+    kind: "api.route",
+    entityId,
+    source,
+    fieldPath,
+    before: side(0, 1),
+    after: side(2, 3)
+  };
+  return { event, detail };
+}
+
+const nextStep = ". Keep accepting requests that met the previous constraints.";
+
+export function createRequestLimitDiff(events) {
+  const cache = new WeakMap();
+  const namedFields = new Map();
+
+  function compare(base, head, entityId, source) {
+    const previous = new Map((base.attrs?.requestLimits || []).map(([prefix, media, fields]) =>
+      [JSON.stringify([prefix, media]), fields]));
+    const byField = new Map();
+    for (const [prefix, media, fields, metadata] of head.attrs?.requestLimits || []) {
+      const oldFields = previous.get(JSON.stringify([prefix, media]));
+      if (!oldFields) continue;
+      for (const [suffix, changes] of changedFields(oldFields, fields, cache)) {
+        const fieldPath = prefix + suffix;
+        const byOwner = new Map();
+        for (const change of changes) {
+          const keyword = change[2];
+          const bound = NUMBER_LIMITS.find(([, exclusive]) => exclusive === keyword);
+          const owner = metadata?.origins?.[suffix]?.[bound?.[0] ?? keyword] ?? null;
+          const key = JSON.stringify(owner);
+          if (!byOwner.has(key)) byOwner.set(key, { owner, changes: [] });
+          byOwner.get(key).changes.push(change);
+        }
+        for (const { owner, changes: ownedChanges } of byOwner.values()) {
+          const key = JSON.stringify([fieldPath, owner]);
+          if (!byField.has(key)) byField.set(key, { fieldPath, owner, variants: [] });
+          byField.get(key).variants.push([media || "parameter schema", ownedChanges]);
+        }
+      }
+    }
+
+    const orderedFields = [...byField.values()].sort(({ fieldPath: a }, { fieldPath: b }) =>
+      Number(a > b) - Number(a < b));
+    for (const { fieldPath, owner, variants } of orderedFields) {
+      const { event, detail } = fieldEvent(entityId, source, fieldPath, variants);
+      if (!owner) {
+        event.message = head.name + " request field " + fieldPath + ": " + detail + nextStep;
+        events.push(event);
+        continue;
+      }
+
+      const key = JSON.stringify([source.file, ...owner]);
+      if (!namedFields.has(key)) {
+        [event.schemaRef, event.schemaFieldPath] = owner;
+        namedFields.set(key, { event, owner, operations: new Map(), details: new Set() });
+        events.push(event);
+      }
+      const group = namedFields.get(key);
+      group.operations.set(head.name, entityId);
+      group.details.add(detail);
     }
   }
 
-  for (const fieldPath of [...byField.keys()].sort()) {
-    const variants = byField.get(fieldPath).sort(([a], [b]) => a.localeCompare(b));
-    const first = variants[0][1];
-    const uniform = variants.every(([, changes]) => JSON.stringify(changes) === JSON.stringify(first));
-    const side = (key, value) => {
-      const values = changes => Object.fromEntries(changes.map(change => [change[key], change[value]]));
-      return uniform ? values(first) : Object.fromEntries(variants.map(([media, changes]) => [media, values(changes)]));
-    };
-    const detail = uniform ? describeChanges(first) : variants.map(([media, changes]) =>
-      media + " (" + describeChanges(changes) + ")").join("; ");
+  function finish() {
+    for (const { event, owner: [ref, suffix], operations, details } of namedFields.values()) {
+      event.affectedOperations = [...operations].map(([name, entityId]) => ({ name, entityId }));
+      const names = [...operations.keys()].slice(0, 3).join(", ");
+      const more = operations.size > 3 ? " and " + (operations.size - 3) + " more" : "";
+      const field = suffix ? " field " + suffix : "";
+      event.message = "Request schema " + ref + field + " (" + names + more + "): " +
+        [...details].join("; ") + nextStep;
+    }
+  }
+
+  return { compare, finish };
+}
+
+export function reportIncompleteRequestLimits(baseSources, headSources, events) {
+  const filePath = source => source.path.replace(/\\/g, "/");
+  const previous = new Map(baseSources.filter(source => source.kind === "API" && source.content)
+    .map(source => [filePath(source), source]));
+  for (const head of headSources) {
+    if (head.kind !== "API" || !head.content) continue;
+    const file = filePath(head);
+    const base = previous.get(file);
+    if (!base || head.content === base.content ||
+        !(head.requestLimitsTruncated || base.requestLimitsTruncated)) continue;
     events.push({
-      type: "api.request_limit_tightened",
-      kind: "api.route",
-      entityId,
-      source,
-      fieldPath,
-      before: side(0, 1),
-      after: side(2, 3),
-      message: head.name + " request field " + fieldPath + ": " + detail +
-        ". Keep accepting requests that met the previous constraints."
+      type: "api.request_limit_comparison_incomplete",
+      kind: "file",
+      entityId: "file:" + file,
+      source: { file },
+      message: "The request body in '" + file + "' was too large to compare fully (" +
+        MAX_FIELDS.toLocaleString("en-US") + "-field limit). Review request constraints in this file manually."
     });
+    previous.delete(file);
   }
 }

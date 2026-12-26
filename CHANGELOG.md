@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed: dangerous changes that passed
 - Warn when an existing OpenAPI or Swagger request field gains tighter validation limits or changes its pattern or format.
+- Warn once per changed OpenAPI or Swagger file when the request comparison reaches its 1,000-field cap and leaves fields unchecked. Group findings by named schema field and list the affected operations. Describe changed patterns as potentially refusing previously accepted values.
 - Compose resolves interpolated ports, privileged mode, host networking, capabilities and volumes, including nested defaults.
 - A malformed OpenAPI JSON file is handed to the facts parser instead of dropped by discovery, so it reports `parse-error-head` or the base `file-not-checked` coverage notice instead of looking like removed routes.
 - A base file with a recorded parse error no longer counts as checked when it is a member of a GraphQL folder, so the base coverage `file-not-checked` notice is emitted.

@@ -651,7 +651,7 @@ function parseOpenApiFacts(filePath, content, getStableId, entities, relations, 
   const hasSecurity = (list) => Array.isArray(list) && list.length > 0 &&
     !list.some(req => req && typeof req === "object" && !Array.isArray(req) && Object.keys(req).length === 0);
   const globalSecurity = hasSecurity(doc.security);
-  const requestLimits = createRequestLimitCollector(doc, resolveOpenApiRef, resolveOpenApiPointer);
+  const requestLimits = createRequestLimitCollector(doc, resolveOpenApiPointer);
   const lines = typeof content === "string" ? content.split(/\r?\n/) : [];
 
   for (const [pathStr, rawPathItem] of Object.entries(doc.paths)) {
@@ -903,7 +903,10 @@ export function extractFacts(files = [], opts = {}) {
           sources.push({
             path: filePath,
             kind: "API",
-            entityCount: entities.length - startEntityCount
+            entityCount: entities.length - startEntityCount,
+            content: crypto.createHash("sha256").update(obj ? JSON.stringify(obj) : f.content ?? "").digest("hex"),
+            requestLimitsTruncated: entities.slice(startEntityCount).some(entity =>
+              entity.attrs?.requestLimits?.some(([, , , metadata]) => metadata.truncated))
           });
         }
       } catch (err) {
