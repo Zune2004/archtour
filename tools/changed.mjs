@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { extractFacts } from "./facts.mjs";
-import { isCandidateSource, shouldSkipDir, DEFAULT_TEST_DIR_NAMES } from "./scan.mjs";
+import { isCandidateFile, isCandidateSource, shouldSkipDir, DEFAULT_TEST_DIR_NAMES, unreadableContentReason, skippedSource, classifyDiscoveredSource } from "./scan.mjs";
 import { isSqlMigrationCandidate, splitSqlStatements } from "./facts-sql.mjs";
 import { isGraphQLFile } from "./facts-graphql.mjs";
 import YAML from "yaml";
@@ -67,14 +67,15 @@ export async function getMergeBase(repoDir, ref) {
   return stdout.trim();
 }
 
-function parseNameStatusZ(stdout, renames) {
+function parseRawDiffZ(stdout, renames, modes) {
   const files = [];
   const tokens = stdout.split("\0");
   let i = 0;
   while (i < tokens.length) {
     const status = tokens[i++];
     if (!status) break;
-    const statusCode = status[0];
+    const [before, after, , , kind] = status.slice(1).split(" ");
+    const statusCode = kind[0];
     if (statusCode === "R" || statusCode === "C") {
       const oldPath = tokens[i++];
       const newPath = tokens[i++];
@@ -84,12 +85,15 @@ function parseNameStatusZ(stdout, renames) {
         if (statusCode === "R") {
           renames.set(normNew, normOld);
         }
+        modes.set(normNew, { before, after });
         files.push(normNew);
       }
     } else {
       const p = tokens[i++];
       if (p) {
-        files.push(p.replace(/\\/g, "/"));
+        const file = p.replace(/\\/g, "/");
+        modes.set(file, { before, after });
+        files.push(file);
       }
     }
   }
@@ -98,23 +102,27 @@ function parseNameStatusZ(stdout, renames) {
 
 /**
  * Lists files changed between mergeBase and HEAD.
- * Uses `git diff -M --name-status -z <mergebase> HEAD` (+ untracked if opts.includeUntracked).
+ * Uses `git diff -M --raw -z <mergebase> HEAD` (+ untracked if opts.includeUntracked).
  */
 export async function getChangedFiles(repoDir, mergeBase, opts = {}) {
   const renames = opts.renames instanceof Map ? opts.renames : new Map();
   // opts.headRef reads the head side from a commit instead of the working tree.
   const headRev = opts.headRef || "HEAD";
 
-  const diffOutput = await execFileAsync("git", ["diff", "-M", "--name-status", "-z", mergeBase, headRev], {
+  const diffOutput = await execFileAsync("git", ["diff", "-M", "--raw", "-z", "--ignore-submodules=none", mergeBase, headRev], {
     cwd: repoDir,
     encoding: "utf8",
     maxBuffer: 50 * 1024 * 1024
   });
-  const files = parseNameStatusZ(diffOutput.stdout, renames);
+  const committedModes = new Map();
+  const workingModes = new Map();
+  const files = parseRawDiffZ(diffOutput.stdout, renames, committedModes);
 
   if (opts.headRef) {
     const unique = Array.from(new Set(files.map(p => p.replace(/\\/g, "/"))));
     unique.renames = renames;
+    unique.committedModes = committedModes;
+    unique.workingModes = workingModes;
     return unique;
   }
 
@@ -132,17 +140,19 @@ export async function getChangedFiles(repoDir, mergeBase, opts = {}) {
 
   // Also include any uncommitted working tree modifications
   try {
-    const wtDiff = await execFileAsync("git", ["diff", "-M", "--name-status", "-z", "HEAD"], {
+    const wtDiff = await execFileAsync("git", ["diff", "-M", "--raw", "-z", "--ignore-submodules=none", "HEAD"], {
       cwd: repoDir,
       encoding: "utf8",
       maxBuffer: 50 * 1024 * 1024
     });
-    const wtFiles = parseNameStatusZ(wtDiff.stdout, renames);
+    const wtFiles = parseRawDiffZ(wtDiff.stdout, renames, workingModes);
     files.push(...wtFiles);
   } catch {}
 
   const unique = Array.from(new Set(files.map(p => p.replace(/\\/g, "/"))));
   unique.renames = renames;
+  unique.committedModes = committedModes;
+  unique.workingModes = workingModes;
   return unique;
 }
 
@@ -526,12 +536,12 @@ export async function batchCatFile(repoDir, queries) {
     try {
       const { stdout } = await execFileAsync("git", ["show", q], {
         cwd: repoDir,
-        encoding: "utf8",
+        encoding: "buffer",
         maxBuffer: 100 * 1024 * 1024
       });
-      const content = stdout.replace(/^\uFEFF/, "");
-      const sha = computeBlobSha(content);
-      results.set(q, { sha, size: Buffer.byteLength(content, "utf8"), buffer: Buffer.from(content, "utf8"), content });
+      const content = stdout.toString("utf8").replace(/^\uFEFF/, "");
+      const sha = computeBlobSha(stdout);
+      results.set(q, { sha, size: stdout.length, buffer: stdout, content });
     } catch (err) {
       const msg = String(err.message || err.stderr || "");
       if (msg.includes("not found") || msg.includes("does not exist") || msg.includes("but not in") || msg.includes("unknown revision") || msg.includes("bad object")) {
@@ -725,7 +735,8 @@ export async function findTouchedCharts(rootDir, mergeBase, changedPaths, headRe
   for (const dir of touched) {
     for (const dependent of dependents.get(dir) || []) touched.add(dependent);
   }
-  return [...touched].sort((a, b) => a.localeCompare(b)).map(dir => ({ dir, atBase: atBase(dir), atHead: atHead(dir) }));
+  return [...touched].sort((a, b) => a.localeCompare(b)).map(dir => ({ dir, atBase: atBase(dir), atHead: atHead(dir),
+    ...(dependents.has(dir) && { dependents: [...dependents.get(dir)] }) }));
 }
 
 // Writes every file of the chart folder at `ref` into destDir. False when the chart has no files at that ref.
@@ -780,7 +791,7 @@ function chartTemplatesPrefix(chartDirDisplay) {
 function removeChartTemplates(files, chartDirDisplay) {
   const prefix = chartTemplatesPrefix(chartDirDisplay);
   for (let i = files.length - 1; i >= 0; i--) {
-    if (String(files[i].path || "").startsWith(prefix)) files.splice(i, 1);
+    if (!files[i].skipped && String(files[i].path || "").startsWith(prefix)) files.splice(i, 1);
   }
 }
 
@@ -1115,7 +1126,7 @@ async function renderHelmCharts({ rootDir, mergeBase, changedPaths, baseFiles, h
         const reason = `Helm template: helm template failed (${failed ? failed.error : "unknown error"}); render it in CI and scan the output`;
         markChartTemplatesSkipped(baseFiles, chartDisplay, reason);
         markChartTemplatesSkipped(headFiles, chartDisplay, reason);
-        outcomes.push({ dir: chartDir, chartDisplay, ok: false, why: reason, baseFailed: baseExists && !baseOk });
+        outcomes.push({ dir: chartDir, chartDisplay, ok: false, why: reason, baseFailed: baseExists && !baseOk, dependents: chart.dependents });
       }
     }
   } finally {
@@ -1146,6 +1157,7 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
   // 1. List changed files under the scanned folder
   const allChanged = await getChangedFiles(rootDir, mergeBase, { ...opts, renames });
   const rawChanged = allChanged.filter(inScope);
+  const changedNames = [...new Set([...rawChanged, ...renames.values()].filter(inScope).map(display))];
   let baseTree, headTree;
   const chartTrees = {
     base: () => baseTree ??= listFilesAtRef(rootDir, mergeBase).then(files => new Set(files)),
@@ -1173,83 +1185,98 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
   const baseFiles = [];
   const headFiles = [];
 
-  if (opts.headRef) {
-    // Head version from git at headRef (missing at headRef = deleted in head)
-    const headQueries = [];
-    for (const relPath of candidatePaths) {
-      headQueries.push(`${opts.headRef}:${relPath}`);
-    }
-    const headResults = await batchCatFile(rootDir, headQueries);
-    for (const relPath of candidatePaths) {
-      const res = headResults.get(`${opts.headRef}:${relPath}`);
-      if (res && res.content != null) {
-        let content = res.content;
-        if (typeof content === "string" && !content.includes("\u0000")) {
-          content = content.replace(/\r\n/g, "\n");
-        }
-        const sha = computeBlobSha(content);
-        headFiles.push({ path: display(relPath), fullPath: path.resolve(rootDir, relPath), content, sha });
-      }
-    }
-  } else {
-    // Head version from disk
-    for (const relPath of candidatePaths) {
-      const fullPath = path.resolve(rootDir, relPath);
-      const shown = display(relPath);
+  function sourceFromBytes(shown, fullPath, bytes) {
+    const reason = unreadableContentReason(bytes);
+    if (reason) return skippedSource(shown, fullPath, reason, bytes);
+    const content = bytes.toString("utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+    const sha = computeBlobSha(bytes);
+    return { path: shown, fullPath, content, sha, byteLength: bytes.length, fingerprint: sha };
+  }
 
-      if (fs.existsSync(fullPath)) {
-        try {
-          let content = fs.readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "");
-          if (!content.includes("\u0000")) {
-            content = content.replace(/\r\n/g, "\n");
-          }
-          const sha = computeBlobSha(content);
-          headFiles.push({ path: shown, fullPath, content, sha });
-        } catch (err) {
-          headFiles.push({ path: shown, fullPath, content: "", error: err.message });
-        }
-      }
+  function specialSource(shown, fullPath, mode) {
+    if (mode === "120000") return skippedSource(shown, fullPath, "symbolic link: link targets are not read");
+    if (mode === "160000") return skippedSource(shown, fullPath, "Git submodule: contents are not checked");
+    return null;
+  }
+
+  for (const relPath of rawChanged) {
+    const committed = allChanged.committedModes.get(relPath);
+    const working = allChanged.workingModes.get(relPath);
+    const before = committed?.before ?? working?.before;
+    const after = working?.after ?? committed?.after;
+    if (before === "160000" || after === "160000") {
+      const shown = display(relPath);
+      const fullPath = path.resolve(rootDir, relPath);
+      if (before === "160000") baseFiles.push(specialSource(shown, fullPath, before));
+      if (after === "160000") headFiles.push(specialSource(shown, fullPath, after));
     }
   }
 
-  // Base version from git cat-file --batch (missing in base = added in head)
-  // For a renamed non-migration file: read from old path, show under new path
-  const batchQueries = [];
-  const queryMeta = [];
-
+  const headQueries = new Map();
   for (const relPath of candidatePaths) {
     const fullPath = path.resolve(rootDir, relPath);
     const shown = display(relPath);
-    const filename = path.basename(relPath);
-    const isMigration = isSqlMigrationCandidate(relPath, fullPath, filename);
-    const oldPath = renames.get(relPath);
-    const gitPath = (!isMigration && oldPath && inScope(oldPath) && isCandidateSource(display(oldPath), opts)) ? oldPath : relPath;
-    const query = `${mergeBase}:${gitPath}`;
-
-    batchQueries.push(query);
-    queryMeta.push({ shown, fullPath, query, renamed: gitPath !== relPath });
+    const committed = allChanged.committedModes.get(relPath);
+    const working = allChanged.workingModes.get(relPath);
+    const special = specialSource(shown, fullPath, working?.after ?? committed?.after);
+    if (special) {
+      if ((working?.after ?? committed?.after) !== "160000") headFiles.push(special);
+      continue;
+    }
+    if (opts.headRef) {
+      headQueries.set(opts.headRef + ":" + relPath, { shown, fullPath });
+      continue;
+    }
+    try {
+      let parent = path.dirname(fullPath);
+      let linkedParent = false;
+      while (parent !== rootDir) {
+        if (fs.lstatSync(parent).isSymbolicLink()) { linkedParent = true; break; }
+        parent = path.dirname(parent);
+      }
+      if (linkedParent || fs.lstatSync(fullPath).isSymbolicLink()) {
+        headFiles.push(specialSource(shown, fullPath, "120000"));
+      } else {
+        headFiles.push(sourceFromBytes(shown, fullPath, fs.readFileSync(fullPath)));
+      }
+    } catch (err) {
+      if (err.code !== "ENOENT" && err.code !== "ENOTDIR") headFiles.push(skippedSource(shown, fullPath, err.message));
+    }
+  }
+  for (const [query, res] of await batchCatFile(rootDir, [...headQueries.keys()])) {
+    const { shown, fullPath } = headQueries.get(query);
+    if (res) headFiles.push(sourceFromBytes(shown, fullPath, res.buffer));
   }
 
-  const batchResults = await batchCatFile(rootDir, batchQueries);
+  // Read renamed non-migration files at their old base paths, displaying them at their new paths.
+  const queryMeta = [];
+  for (const relPath of candidatePaths) {
+    const fullPath = path.resolve(rootDir, relPath);
+    const shown = display(relPath);
+    const isMigration = isSqlMigrationCandidate(relPath, fullPath, path.basename(relPath));
+    const oldPath = renames.get(relPath);
+    const gitPath = (!isMigration && oldPath && inScope(oldPath) && isCandidateSource(display(oldPath), opts)) ? oldPath : relPath;
+    const committed = allChanged.committedModes.get(relPath) ?? allChanged.committedModes.get(gitPath);
+    const working = allChanged.workingModes.get(relPath);
+    const mode = committed?.before ?? working?.before;
+    const special = specialSource(shown, fullPath, mode);
+    if (special) {
+      if (mode !== "160000") baseFiles.push(special);
+    } else {
+      queryMeta.push({ shown, fullPath, query: mergeBase + ":" + gitPath, renamed: gitPath !== relPath });
+    }
+  }
+  const batchResults = await batchCatFile(rootDir, queryMeta.map(meta => meta.query));
 
-  // The sibling listing also returns the old path of a renamed file. Its content is already read under the new path:
-  // reading it twice would show one model as two and report the second as removed.
+  // Expanded siblings may also include the old path of a renamed file.
   const readAsRenamed = new Set(queryMeta.filter(m => m.renamed).map(m => m.query));
-
   for (const meta of queryMeta) {
     if (!meta.renamed && readAsRenamed.has(meta.query)) continue;
     const res = batchResults.get(meta.query);
-    if (res && res.content != null) {
-      let content = res.content;
-      if (typeof content === "string" && !content.includes("\u0000")) {
-        content = content.replace(/\r\n/g, "\n");
-      }
-      const sha = computeBlobSha(content);
-      baseFiles.push({ path: meta.shown, fullPath: meta.fullPath, content, sha });
-    }
+    if (res) baseFiles.push(sourceFromBytes(meta.shown, meta.fullPath, res.buffer));
   }
 
-  const rawYaml = new Map(headFiles.filter(f => /\.ya?ml$/i.test(f.path)).map(f => [f.path, f.error ? null : f.content]));
+  const rawYaml = new Map(headFiles.filter(f => /\.ya?ml$/i.test(f.path)).map(f => [f.path, f.error || f.skipped ? null : f.content]));
 
   // Render every touched Helm chart and replace its raw templates with the rendered manifests.
   const helmNotices = [];
@@ -1287,9 +1314,18 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
     }
   }
 
+  // A library chart cannot be rendered by itself: its helpers were checked when every chart that uses it was rendered.
+  const outcomeByDir = new Map((chartOutcomes || []).map(o => [o.dir, o]));
+  const renderedByUsers = (o, seen = new Set()) => {
+    if (!o || seen.has(o.dir)) return false;
+    seen.add(o.dir);
+    return o.ok || (o.dependents?.length > 0 && o.dependents.every(dir => renderedByUsers(outcomeByDir.get(dir), new Set(seen))));
+  };
+
   if (notRendered.length > 0) {
-    const chartExtensions = /\.(?:ya?ml|tpl|tgz)$/i;
+    const chartExtensions = /\.(?:ya?ml|json|tpl|tgz)$/i;
     const flaggedCharts = new Set();
+    const alreadySkipped = new Set(headFacts.skipped.map(s => s.path));
     for (const s of Array.isArray(headFacts?.skipped) ? headFacts.skipped : []) {
       const sp = String(s.path || "");
       if (!sp) continue;
@@ -1308,14 +1344,16 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
         const prefix = nr.chartDisplay ? `${nr.chartDisplay}/` : "";
         return displayP === nr.chartDisplay || displayP.startsWith(prefix);
       });
-      if (!hit) continue;
-      if (flaggedCharts.has(hit.chartDisplay)) continue;
-      const templatePrefix = hit.chartDisplay ? `${hit.chartDisplay}/templates/` : "templates/";
-      if (displayP.startsWith(templatePrefix)) continue;
+      if (!hit || alreadySkipped.has(displayP)) continue;
+      const templatePrefix = hit.chartDisplay ? hit.chartDisplay + "/templates/" : "templates/";
+      const helper = displayP.startsWith(templatePrefix) && /\.tpl$/i.test(displayP);
+      if (!helper && displayP.startsWith(templatePrefix)) continue;
+      if (helper && renderedByUsers(hit)) continue;
       if (!chartExtensions.test(path.basename(displayP))) continue;
       const skip = {
         path: displayP,
-        reason: `Helm chart ${hit.chartDisplay || "."} was not rendered (${hit.why}); a change to ${path.basename(displayP)} can change every manifest`
+        reason: helper ? "Helm template: render with `helm template` and scan the output" : `Helm chart ${hit.chartDisplay || "."} was not rendered (${hit.why}); a change to ${path.basename(displayP)} can change every manifest`,
+        coverageOnly: !helper && flaggedCharts.has(hit.chartDisplay)
       };
       if (!headFacts.skipped) headFacts.skipped = [];
       headFacts.skipped.push(skip);
@@ -1350,14 +1388,13 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
 
   // Add folder skip notices: files in rawChanged that are not candidates but whose basename is a candidate
   // and are excluded only by default skipped folders (not user --ignore)
-  for (const p of rawChanged) {
-    const displayP = display(p);
+  for (const displayP of changedNames) {
     const isCandidate = isCandidateSource(displayP, opts);
     if (isCandidate) continue; // Already in candidatePaths
 
     // Check if the basename alone is a candidate (file name is checkable)
-    const filename = path.basename(p);
-    const isNameCandidate = isCandidateSource(filename, opts);
+    const filename = path.basename(displayP);
+    const isNameCandidate = isCandidateFile(filename, displayP, path.resolve(repoDir, displayP));
     if (!isNameCandidate) continue; // Not a candidate file
 
     // Check if it's excluded only by default skipped folder
@@ -1457,7 +1494,68 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
 
   // changedPaths: every file the change touches under the scanned folder, relative to it (candidatePaths also holds the
   // expanded migration and GraphQL folders, which the change did not touch).
-  return { baseFacts, headFacts, mergeBase, candidatePaths, rootDir, changedPaths: rawChanged.map(display) };
+  return { baseFacts, headFacts, mergeBase, candidatePaths, rootDir, changedPaths: changedNames };
+}
+
+// Rebuild the full static scan at the merge base. Reuse the working tree scan for
+// unchanged files and read the original paths of edits, deletions, and renames.
+export async function getBaseStateFacts(targetDir, changed, currentFiles, opts) {
+  const { rootDir, mergeBase, changedPaths } = changed;
+  const scope = repoScope(rootDir, targetDir);
+  const prefix = scope ? scope + "/" : "";
+  const args = ["ls-tree", "-r", "-z", mergeBase];
+  if (scope) args.push("--", ":(literal)" + scope);
+  const { stdout } = await execFileAsync("git", args, { cwd: rootDir, encoding: "utf8", maxBuffer: 200 * 1024 * 1024 });
+  const tree = new Map();
+  for (const entry of stdout.split("\0").filter(Boolean)) {
+    const tab = entry.indexOf("\t");
+    const name = entry.slice(tab + 1);
+    if (name.startsWith(prefix)) tree.set(name.slice(prefix.length), entry.slice(0, tab).split(" ")[0]);
+  }
+
+  const edited = new Set(changedPaths);
+  const current = new Map(currentFiles.map(file => [file.path, file]));
+  const files = [];
+  const queries = new Map();
+  const changedCharts = changedPaths.filter(isChartFile).map(file => path.posix.dirname(file));
+  const hasBaseChart = dir => ["Chart.yaml", "Chart.yml"].some(name => tree.get(dir ? dir + "/" + name : name)?.startsWith("100"));
+  for (const [name, mode] of tree) {
+    if (!mode.startsWith("100")) continue;
+    const existing = current.get(name);
+    const chartChanged = changedCharts.some(dir => dir === "." || name.startsWith(dir + "/"));
+    if (!edited.has(name) && !chartChanged) {
+      if (existing) files.push(existing);
+      continue;
+    }
+    const chart = chartAncestor(name, hasBaseChart);
+    const chartRoot = chart === "" ? "." : chart;
+    const isHelper = chart !== null && name.startsWith(chart ? chart + "/templates/" : "templates/") && /\.tpl$/i.test(name);
+    const fullPath = path.resolve(targetDir, name);
+    const maxDepth = opts.maxDepth ?? 12;
+    if (name.split("/").length > Math.max(1, maxDepth)) continue;
+    // Use the same folder filters as a full scan, including the configured SQL migration paths.
+    const probe = isHelper || (name.endsWith(".sql") && isSqlMigrationCandidate(name, fullPath, path.basename(name)))
+      ? name + ".yaml" : name;
+    if (!isCandidateSource(probe, opts) && !existing) continue;
+    queries.set(mergeBase + ":" + prefix + name, { name, fullPath, isHelper, chartRoot });
+  }
+
+  // Bound the batch size by path count so repositories with many changed files do
+  // not need to hold every old blob in memory at once.
+  const keys = [...queries.keys()];
+  for (let i = 0; i < keys.length; i += 32) {
+    for (const [query, res] of await batchCatFile(rootDir, keys.slice(i, i + 32))) {
+      if (!res) throw new Error("Unable to read base candidate " + query);
+      const { name, fullPath, isHelper, chartRoot } = queries.get(query);
+      // An unread base file (encoding here, size in extractFacts) hides older problems: the base count gets lower, so the check stricter.
+      const reason = unreadableContentReason(res.buffer);
+      const file = reason ? skippedSource(name, fullPath, reason, res.buffer)
+        : classifyDiscoveredSource(name, fullPath, res.content, { isHelper, chartRoot });
+      if (file) files.push(file);
+    }
+  }
+  files.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: "base" }));
+  return extractFacts(files, { rootDir: targetDir });
 }
 
 // Repo-relative, forward-slash path of dir inside rootDir ("" for the root itself).

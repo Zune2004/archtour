@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { scanRepo, discoverFiles } from "./scan.mjs";
 import { extractFacts } from "./facts.mjs";
 import { diffFacts } from "./facts-diff.mjs";
-import { isInsideGitRepo, getChangedFacts, resolveBasePolicy } from "./changed.mjs";
+import { isInsideGitRepo, getChangedFacts, getBaseStateFacts, resolveBasePolicy } from "./changed.mjs";
 import { FactsCache } from "./facts-cache.mjs";
 import {
   loadRules,
@@ -40,6 +40,8 @@ import { loadImportedFindings, SUPPORTED_TOOLS, LINTER_CONFIG_FILES } from "./im
 
 // ---------------------------------------------------------------- helpers
 
+const VERSION = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+
 // A PR needs a human when a file it changes is a database or API contract source (as the facts already classify it),
 // when it changes the Archtour policy (.archtour/), or when it has a blocking finding, overridden or not.
 // It is information only: it never changes the verdict or the exit code.
@@ -50,6 +52,16 @@ function computeNeedsHuman(changedPaths = [], baseFacts = {}, headFacts = {}, fi
   const kindOf = new Map();
   for (const src of [...(baseFacts.sources || []), ...(headFacts.sources || [])]) {
     if (src && src.path && src.kind) kindOf.set(src.path.split(String.fromCharCode(92)).join("/"), src.kind);
+  }
+  const unread = new Map();
+  for (const facts of [baseFacts, headFacts]) {
+    for (const record of [...(facts.skipped || []), ...(facts.parseErrors || []), ...(facts.errors || []).filter(e => e.skipped)]) {
+      const name = record.path || record.file;
+      const reason = record.reason || record.message || record.error;
+      if (!name || !reason) continue;
+      const file = name.split(String.fromCharCode(92)).join("/");
+      unread.set(file, reason); // the head's reason wins
+    }
   }
   const importedTools = new Set();
   for (const imp of importArgs || []) {
@@ -72,8 +84,11 @@ function computeNeedsHuman(changedPaths = [], baseFacts = {}, headFacts = {}, fi
     } else if (file === ".archtour" || file.startsWith(".archtour/")) reasons.push(`Archtour policy change: ${file}`);
     // A PR that edits CI can switch this very check off.
     else if (file.startsWith(".github/workflows/") || file.startsWith(".github/actions/")) reasons.push(`CI workflow change: ${file}`);
-    else if (NEEDS_HUMAN_DB_KINDS.has(kindOf.get(file))) reasons.push(`database change: ${file}`);
-    else if (NEEDS_HUMAN_API_KINDS.has(kindOf.get(file))) reasons.push(`API contract change: ${file}`);
+    else {
+      if (unread.has(file)) reasons.push(`not read: ${file} (${unread.get(file)})`);
+      if (NEEDS_HUMAN_DB_KINDS.has(kindOf.get(file))) reasons.push(`database change: ${file}`);
+      else if (NEEDS_HUMAN_API_KINDS.has(kindOf.get(file))) reasons.push(`API contract change: ${file}`);
+    }
   }
   for (const f of findings) {
     if (!f.excepted && (f.level === "hard" || f.level === "soft")) reasons.push(`blocking finding: ${f.ruleId}`);
@@ -178,12 +193,25 @@ function listPolicyFiles(dir) {
 // <base> <head> folder mode: the paths (relative) whose content differs between the two folders, or that exist on
 // only one side.
 function changedBetweenDirs(baseDir, headDir, relPaths) {
-  const read = (p) => { try { return fs.readFileSync(p); } catch { return null; } };
+  const read = (dir, rel) => {
+    try {
+      const parts = rel.split("/");
+      for (const [i, part] of parts.entries()) {
+        dir = path.join(dir, part);
+        const stat = fs.lstatSync(dir);
+        if (stat.isSymbolicLink()) return ["link", Buffer.from(fs.readlinkSync(dir))];
+        if (i === parts.length - 1 && stat.isFile()) return ["file", fs.readFileSync(dir)];
+      }
+      return ["other", null];
+    } catch (err) {
+      return [err.code === "ENOENT" || err.code === "ENOTDIR" ? "missing" : "unreadable", null];
+    }
+  };
   const changed = [];
   for (const rel of new Set(relPaths)) {
-    const a = read(path.join(baseDir, rel));
-    const b = read(path.join(headDir, rel));
-    if (a === null || b === null ? a !== b : !a.equals(b)) changed.push(rel);
+    const [typeA, a] = read(baseDir, rel);
+    const [typeB, b] = read(headDir, rel);
+    if (typeA !== typeB || typeA === "unreadable" || (a && !a.equals(b))) changed.push(rel);
   }
   return changed;
 }
@@ -235,7 +263,7 @@ function getOutputFindings(findings, opts) {
   return { outputFindings: paginated, totalMatched, showingLine };
 }
 
-function formatBriefReport(findings, verdict, exitCode, summary, showingLine) {
+function formatBriefReport(findings, verdict, exitCode, summary, showingLine, baselineAdvisory) {
   const lines = [];
   for (const f of findings) {
     const level = f.level;
@@ -250,6 +278,7 @@ function formatBriefReport(findings, verdict, exitCode, summary, showingLine) {
     }
     lines.push(`${level} ${ruleId} ${entity} ${fileLine}`);
   }
+  if (baselineAdvisory) lines.push(baselineAdvisory);
   if (showingLine) {
     lines.push(showingLine);
   }
@@ -707,9 +736,9 @@ async function handleBaselineCommand(targetArg, opts = {}) {
     counts[f.ruleId] = (counts[f.ruleId] || 0) + 1;
   }
 
-  const sortedCounts = {};
+  const sortedCounts = { archtourVersion: VERSION };
   for (const k of Object.keys(counts).sort()) {
-    sortedCounts[k] = counts[k];
+    if (k !== "archtourVersion") sortedCounts[k] = counts[k];
   }
 
   ensureDir(path.dirname(path.resolve(outPath)));
@@ -870,6 +899,9 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
   let events = [];
   let candidateFilesCount = 0;
   let candidatePaths = [];
+  let changedSnapshot;
+  const baseChartSkips = [];
+  const headChartSkips = [];
   let changedPaths = []; // files the change touches (for needsHuman); none in --state mode
 
   const cache = opts.cacheDir ? new FactsCache(opts.cacheDir) : null;
@@ -903,24 +935,24 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
       policyCleanup();
       die("--render-helm on: helm not found", 3);
     }
-    let changedRes;
+
     try {
-      changedRes = await getChangedFacts(targetDir, opts.changedFrom, opts, cache);
+      changedSnapshot = await getChangedFacts(targetDir, opts.changedFrom, opts, cache);
     } catch (err) {
       policyCleanup();
       die(`--changed-from ${opts.changedFrom}: ${String(err.stderr || err.message).trim()}`, 3);
     }
-    candidateFilesCount = changedRes.candidatePaths ? changedRes.candidatePaths.length : 0;
-    candidatePaths = changedRes.candidatePaths || [];
-    changedPaths = changedRes.changedPaths || [];
-    baseFacts = changedRes.baseFacts;
-    headFacts = changedRes.headFacts;
+    candidateFilesCount = changedSnapshot.candidatePaths ? changedSnapshot.candidatePaths.length : 0;
+    candidatePaths = changedSnapshot.candidatePaths || [];
+    changedPaths = changedSnapshot.changedPaths || [];
+    baseFacts = changedSnapshot.baseFacts;
+    headFacts = changedSnapshot.headFacts;
     const diff = diffFacts(baseFacts, headFacts);
     events = diff.events;
     const evalRes = evaluateRules(rulesResult.rules, diff, baseFacts, headFacts, opts);
     findings = evalRes.findings;
   } else {
-    const discoveryOpts = { ...opts, collectChartInputs: true };
+    const discoveryOpts = { ...opts, collectChartInputs: true, collectSkippedCandidates: true };
     const baseDisc = discoverFiles(baseDir, discoveryOpts);
     baseFacts = extractFacts(baseDisc.files, { truncated: baseDisc.truncated, reason: baseDisc.reason, rootDir: baseDir });
 
@@ -962,13 +994,18 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
       ...listLinterConfigFiles(headDir)
     ]);
 
+    const changedSet = new Set(changedPaths);
+    for (const facts of [baseFacts, headFacts]) {
+      const unchangedFolderSkips = new Set(facts.skipped.filter(s => s.folderSkip && !changedSet.has(s.path)).map(s => s.path));
+      facts.skipped = facts.skipped.filter(s => !unchangedFolderSkips.has(s.path));
+      facts.errors = facts.errors.filter(e => !e.skipped || !unchangedFolderSkips.has(e.file));
+    }
+
     const diff = diffFacts(baseFacts, headFacts);
     events = diff.events;
     const evalRes = evaluateRules(rulesResult.rules, diff, baseFacts, headFacts, opts);
     findings = evalRes.findings;
 
-    const baseChartSkips = [];
-    const headChartSkips = [];
     // A chart file the static scan already skipped as a Helm template (a values.yaml containing {{ }}) is reported once.
     const templateSkipped = new Set([...(baseFacts.skipped || []), ...(headFacts.skipped || [])]
       .filter(s => s.reason?.startsWith("Helm template:")).map(s => s.path));
@@ -1100,6 +1137,7 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
   // Baseline ratchet
   const baselinePath = opts.baseline || path.join(policyDir, ".archtour", "baseline.json");
   const celebrations = [];
+  let baselineAdvisory;
   if (fs.existsSync(baselinePath)) {
     let baselineData;
     try {
@@ -1112,25 +1150,41 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
       ? baselineData.rules
       : (baselineData || {});
 
-    let currentFacts;
-    let currentEvents;
-    if (isStateMode) {
-      currentFacts = headFacts;
-      currentEvents = events;
-    } else if (isChangedMode && inGit) {
-      const disc = discoverFiles(targetDir, opts);
-      currentFacts = extractFacts(disc.files, { truncated: disc.truncated, reason: disc.reason });
-      currentEvents = extractStateEvents(currentFacts);
-    } else {
-      currentFacts = headFacts;
-      currentEvents = extractStateEvents(currentFacts);
-    }
-    const { findings: stateFindings } = evaluateRules(rulesResult.rules, { events: currentEvents }, {}, currentFacts, opts);
+    const countFor = (ruleId) => ruleId !== "archtourVersion" && Number.isFinite(baselineCounts[ruleId]) ? baselineCounts[ruleId] : 0;
+    const oldBaseline = baselineData?.archtourVersion !== VERSION;
+    const stateCounts = (facts) => {
+      // Comparison-only skips describe this change and were never part of a baseline state scan.
+      const comparisonPaths = new Set((facts.skipped || []).filter(s => s.folderSkip || s.coverageOnly).map(s => s.path));
+      const snapshot = {
+        ...facts,
+        skipped: (facts.skipped || []).filter(s => !comparisonPaths.has(s.path)),
+        errors: (facts.errors || []).filter(e => !e.skipped || !comparisonPaths.has(e.file))
+      };
+      const events = extractStateEvents(snapshot);
+      const { findings } = evaluateRules(rulesResult.rules, { events }, {}, snapshot, opts);
+      const counts = Object.create(null);
+      for (const finding of findings) {
+        if (finding.level !== "off") counts[finding.ruleId] = (counts[finding.ruleId] || 0) + 1;
+      }
+      return counts;
+    };
 
-    const currentCounts = {};
-    for (const f of stateFindings) {
-      if (f.level === "off") continue;
-      currentCounts[f.ruleId] = (currentCounts[f.ruleId] || 0) + 1;
+    const currentDisc = changedSnapshot ? discoverFiles(targetDir, opts) : null;
+    const currentCounts = stateCounts(currentDisc ? extractFacts(currentDisc.files) : headFacts);
+    const importedIds = new Set(importedFindings.map(f => f.ruleId));
+    let olderProblems = 0;
+    let baseCounts = null;
+    if (oldBaseline && !isStateMode && rulesResult.rules.some(rule =>
+      !importedIds.has(rule.id) && (currentCounts[rule.id] || 0) > countFor(rule.id)
+    )) {
+      try {
+        const snapshot = changedSnapshot && !currentDisc.truncated
+          ? await getBaseStateFacts(targetDir, changedSnapshot, currentDisc.files, opts)
+          : changedSnapshot ? null : baseFacts;
+        if (snapshot && !snapshot.truncated) baseCounts = stateCounts(snapshot);
+      } catch {
+        // An unavailable base cannot justify relaxing the recorded counts.
+      }
     }
 
     // Include imported findings in ratchet counts
@@ -1141,14 +1195,27 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
 
     for (const rule of rulesResult.rules) {
       const ruleId = rule.id;
-      const baseCount = baselineCounts[ruleId] || 0;
+      const baseCount = countFor(ruleId);
       const currCount = currentCounts[ruleId] || 0;
 
       if (currCount > baseCount) {
+        let limit = baseCount;
+        if (oldBaseline && !importedIds.has(ruleId)) {
+          if (isStateMode) {
+            olderProblems += currCount - baseCount;
+          } else if (baseCounts) {
+            const observed = baseCounts[ruleId] || 0;
+            if (currCount <= observed) {
+              olderProblems += currCount - baseCount;
+              continue;
+            }
+            limit = observed;
+          }
+        }
         findings.push({
           ruleId,
           level: rule.level,
-          message: `ratchet: ${ruleId} ${baseCount} -> ${currCount}`,
+          message: `ratchet: ${ruleId} ${limit} -> ${currCount}`,
           owners: Array.isArray(rule.owners) ? [...rule.owners] : (rule.owners ? [rule.owners] : []),
           docs: rule.docs || null,
           source: { file: path.relative(process.cwd(), baselinePath) || baselinePath, line: 1 }
@@ -1160,9 +1227,9 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
 
     // Imported ids are not in the built-in pack; ratchet them too when rules.yml did not declare them.
     const declaredRuleIds = new Set(rulesResult.rules.map((r) => r.id));
-    for (const ruleId of new Set(importedFindings.map((f) => f.ruleId))) {
+    for (const ruleId of importedIds) {
       if (declaredRuleIds.has(ruleId)) continue;
-      const baseCount = baselineCounts[ruleId] || 0;
+      const baseCount = countFor(ruleId);
       const currCount = currentCounts[ruleId] || 0;
       if (currCount > baseCount) {
         const sample = importedFindings.find((f) => f.ruleId === ruleId);
@@ -1177,6 +1244,12 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
       } else if (currCount < baseCount) {
         celebrations.push(`🎉 ratchet: ${ruleId} dropped from ${baseCount} to ${currCount}! Run \`archtour baseline\` to lock it in.`);
       }
+    }
+    if (olderProblems > 0) {
+      const previous = typeof baselineData?.archtourVersion === "string"
+        ? baselineData.archtourVersion.replace(/[\r\n]/g, " ").trim().slice(0, 100) || "unknown" : "unknown";
+      baselineAdvisory = 'baseline.json was written by an older Archtour (' + previous +
+        '); this version finds ' + olderProblems + ' older problems it did not count. Run "archtour baseline ." and commit the file.';
     }
   }
 
@@ -1250,7 +1323,9 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
   const { auditOverrides } = applyOverrides(findings, rulesResult.rules, opts);
 
   // Needs-human computation
-  const needsHuman = computeNeedsHuman(changedPaths, baseFacts, headFacts, findings, opts.import);
+  const needsHuman = computeNeedsHuman(changedPaths,
+    { ...baseFacts, skipped: [...(baseFacts.skipped || []), ...baseChartSkips] },
+    { ...headFacts, skipped: [...(headFacts.skipped || []), ...headChartSkips] }, findings, opts.import);
 
   // Exit code calculation
   let exitCode = getExitCode(findings);
@@ -1275,6 +1350,7 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
   // Markdown output with filtered findings (but title uses all findings)
   const mdReport = formatMarkdownReport(findings, {
     celebrations,
+    baselineAdvisory,
     policyChanges,
     headSha: opts.headSha || "",
     auditOverrides,
@@ -1314,7 +1390,7 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
   }
 
   if (opts.brief) {
-    console.log(formatBriefReport(outputFindings, verdict, exitCode, fullSummary, showingLine));
+    console.log(formatBriefReport(outputFindings, verdict, exitCode, fullSummary, showingLine, baselineAdvisory));
   } else if (opts.json) {
     const activeFindings = findings.filter(f => !f.excepted && !f.overridden);
     const counts = {
@@ -1335,7 +1411,7 @@ async function handleCheckCommand(baseDir, headDir, opts = {}) {
       findings: outputFindings,
       overrides: auditOverrides,
       celebrations,
-      warnings: rulesResult.warnings || [],
+      warnings: [...(rulesResult.warnings || []), ...(baselineAdvisory ? [{ message: baselineAdvisory }] : [])],
       needsHuman
     };
     if (opts.limit !== undefined || opts.offset !== undefined || opts.only !== undefined) {
@@ -1590,7 +1666,7 @@ async function main() {
   // (`--md check`, a folder named `facts`) stays a value.
   const [cmd, ...rest] = argv;
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log(JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
+    console.log(VERSION);
     return;
   }
   const helpCmd = COMMANDS.has(cmd) ? cmd : detectCommand(argv);

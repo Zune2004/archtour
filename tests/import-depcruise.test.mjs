@@ -507,7 +507,9 @@ test("depcruise: baseline written with --import, then check: same file no ratche
   try {
     const bl = run(["baseline", headDir, "--import", `depcruise:${DEPCRUISE_MIXED}`, "--out", out.file]);
     assert.strictEqual(bl.status, 0, bl.stderr);
-    assert.deepStrictEqual(JSON.parse(fs.readFileSync(out.file, "utf8")),
+    const { archtourVersion, ...counts } = JSON.parse(fs.readFileSync(out.file, "utf8"));
+    assert.match(archtourVersion, /^\d+\.\d+\.\d+/);
+    assert.deepStrictEqual(counts,
       { "depcruise/no-circular": 1, "depcruise/no-orphans": 1, "depcruise/no-ui-to-db": 1 });
 
     const same = parseJson(runCheck({ baseDir, headDir, imports: [`depcruise:${DEPCRUISE_MIXED}`], baselineFile: out.file }));

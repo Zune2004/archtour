@@ -204,9 +204,9 @@ See [`docs/GUARDRAILS.md`](https://github.com/Zune2004/archtour/blob/main/docs/G
 
 | Format | Blocks (exit 1 or 2) | Warns (exit 0) |
 |---|---|---|
-| **SQL migrations** (`.sql` in `migrations/`, `db/migrate/`, `sql/migrations/`, `flyway/`, Flyway `V1__*.sql`, Prisma `migrations/*/migration.sql`, Drizzle `drizzle/`, Liquibase `db/changelog/`; add any other folder with `--migration-dir`) | Dropped tables (`DROP TABLE`), dropped columns (`DROP COLUMN`), editing already-applied migrations. | Unsafe `NOT NULL` without `DEFAULT`, non-concurrent index creation on existing tables, column type narrowing, renaming tables or columns. |
+| **SQL migrations** (`.sql` in `migrations/`, `db/migrate/`, `sql/migrations/`, `flyway/`, Flyway `V1__*.sql`, Prisma `migrations/*/migration.sql`, Drizzle `drizzle/`, Liquibase `db/changelog/`; add any other folder with `--migration-dir`) | Dropped tables (`DROP TABLE`), dropped columns (`DROP COLUMN`), editing already-applied migrations. | Unsafe `NOT NULL` without `DEFAULT`, non-concurrent index creation on existing tables, column type narrowing, renaming tables or columns, new constraints on existing rows, and UPDATE without WHERE. |
 | **Prisma** (`schema.prisma`) | Removed models, removed fields. | Column type changes, changing optional fields to required, renamed models or fields. |
-| **OpenAPI** (`.yaml`, `.json`) | Removed routes/methods, removed security schemes (`security: []`). | New required query or body parameters added, new public routes without security. (Note: response-field and type changes and multi-file OpenAPI `$ref`s are not checked; for deep OpenAPI checks use oasdiff.) |
+| **OpenAPI** (`.yaml`, `.json`) | Removed routes/methods, removed security schemes (`security: []`). | New required query or body parameters added, new public routes without security, and tighter request limits. (Note: response-field and type changes and multi-file OpenAPI `$ref`s are not checked; for deep OpenAPI checks use oasdiff.) |
 | **GraphQL** (`.graphql`, `.gql`, `.graphqls`) | Breaking type and field removals, newly required arguments. | Dangerous enum value changes. |
 | **Protocol Buffers** (`.proto`) | Reused field numbers, changed field numbers, removed fields without reserving, removed gRPC services or RPC methods, field type changes. | Removed enum values, package changes, new required fields, existing fields made required. |
 | **Docker Compose** (`compose.yaml`) | Privileged containers (`privileged: true`), Docker socket mounts (`/var/run/docker.sock`), host network mode (`network_mode: host`), public interface port bindings (`0.0.0.0`). | External or untrusted container registry, container image changes, new service dependencies. |
@@ -219,7 +219,7 @@ For large monorepos and enterprise codebases:
 - **Use the PR fast path (`--changed-from`):** The default Action and CLI `--changed-from <base>` inspects only files modified in the PR without walking the full tree.
 - **Candidate limits (`--max-files`):** Full-tree scans (`check` and `baseline`) default to 20,000 candidate files. Scans hitting the cap fail closed: `check` emits a `hard` finding `scan-truncated` ("N candidate files were not checked; raise --max-files"), which is not adjustable and cannot be overridden; `baseline` exits 3 to prevent recording incomplete baselines. The fix is to raise `--max-files <n>`.
 - **File size cap (`--max-file-size <MB>`):** files over 5 MB are not parsed (Terraform plan JSON: 50 MB). Raise it for large
-  generated specs; an edited file over the cap in both revisions gets an advisory `file-not-checked`.
+  generated specs. An edit to a file over the cap in both revisions gets an advisory `file-not-checked` and `Needs a human: yes`, even if the file size is unchanged.
 - **What is slow:** Touching very large migration folders (thousands of migration files in a single directory) requires git history inspection across that directory. Keep migration directories partitioned by service or domain where possible.
 - **One approver per PR run:** Override resolution accepts the latest valid comment from the most recent user who applied the `archtour-override` label. When multiple team rules are touched, the overriding user must belong to all required owner teams, or changes should be split across PRs.
 
@@ -229,7 +229,7 @@ Archtour catches risky changes made **by mistake**: a dropped column, an edited 
 
 Known gaps (the check does not see these changes):
 
-- **Helm charts** are rendered with `helm template` when helm is available (it is on GitHub's Linux runners); charts whose dependencies are not vendored in `charts/` cannot be rendered and still block with `changed-file-not-checked`.
+- **Helm charts** are rendered with `helm template` when Helm is available, including on GitHub's Linux runners. Archtour renders the chart without unvendored dependencies and reports one advisory per chart. Vendor dependencies in `charts/` to include them in the check.
 - **Compose `extends:` / `include:`:** files pulled in from elsewhere are not merged into the service that uses them.
 - **OpenAPI `$ref` to other files:** routes defined in a referenced file are not followed.
 - **Liquibase XML/YAML changelogs and kustomize inline patches:** not read.
@@ -240,7 +240,7 @@ Known gaps (the check does not see these changes):
 
 ## Files it cannot read
 
-A new or edited unreadable file with no base skip or successful base parse gets a soft `changed-file-not-checked` finding. Edits to Helm templates still block. Edits to non-template files or oversized files already skipped in base and changes in folders skipped by default get an advisory `file-not-checked`. If the file parsed in base, a new skip also triggers soft `parse-error-head`. If you render Helm charts and scan the output in another step, lower `changed-file-not-checked` to `advisory` in the base branch's `.archtour/rules.yml` (see [GUARDRAILS 8.7](https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#file-not-checked)).
+A new or edited unreadable file with no base skip or successful base parse gets a soft `changed-file-not-checked` finding. Edits to Helm templates still block. A change to an oversized file in both revisions or a candidate in a folder skipped by default gets an advisory `file-not-checked`. In Git mode with `--render-helm off`, an edit to a chart's `values.yaml` can block with `changed-file-not-checked`. If the file parsed in base, a new skip also triggers soft `parse-error-head`. When either revision records a changed file as unread, the report says `Needs a human: yes` even if the corresponding rule is off. If you render Helm charts and scan the output in another step, lower `changed-file-not-checked` to `advisory` in the base branch's `.archtour/rules.yml` (see [GUARDRAILS 8.7](https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#file-not-checked)).
 
 ## How it compares
 

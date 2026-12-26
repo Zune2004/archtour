@@ -243,6 +243,9 @@ test("B1: a library chart change renders a chart that depends on it through file
     assert.deepEqual(blockingFindings(run.json.findings), [
       ["no-k8s-privileged-containers", "Deployment/default/web/web", "charts/api/templates/deploy.yaml"]
     ]);
+    const off = runCheck(dir, base, ["--render-helm", "off"]);
+    assert.ok(off.json.findings.some(f => f.ruleId === "changed-file-not-checked" && f.source.file === "charts/common/templates/_deploy.tpl"),
+      "with rendering off the helper is reported as not checked");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }

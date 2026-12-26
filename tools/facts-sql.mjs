@@ -10,6 +10,7 @@ import { getMigrationDirs } from "./settings.mjs";
  * - Double quotes ("...") with "" and \" escapes
  * - Backticks (`...`) with `` and \` escapes
  * - PostgreSQL dollar-quoted strings ($tag$...$tag$ or $$...$$)
+ * - psql commands and inline COPY data
  * - Line comments (-- ...)
  * - Block comments (/* ... * /)
  * Returns array of { text, line }
@@ -21,6 +22,22 @@ export function splitSqlStatements(content = "") {
   let line = 1;
   let stmtStartLine = 1;
   let buf = "";
+
+  function finishStatement() {
+    const text = buf.trim();
+    if (text) statements.push({ text, line: stmtStartLine });
+    buf = "";
+    return text;
+  }
+
+  function skipCopyData() {
+    const endMarker = /^\\\.[ \t]*\r?$/gm;
+    endMarker.lastIndex = i;
+    const end = endMarker.exec(content);
+    const stop = end ? end.index + end[0].length : len;
+    line += (content.slice(i, stop).match(/\n/g) || []).length;
+    i = stop;
+  }
 
   while (i < len) {
     const ch = content[i];
@@ -44,7 +61,7 @@ export function splitSqlStatements(content = "") {
 
     // 2. Block comment (/* ... */)
     if (ch === "/" && next === "*") {
-      let endComment = content.indexOf("*/", i + 2);
+      const endComment = content.indexOf("*/", i + 2);
       if (endComment === -1) {
         break;
       }
@@ -77,6 +94,29 @@ export function splitSqlStatements(content = "") {
         i = eol + 1;
         continue;
       }
+    }
+
+    if (ch === "\\") {
+      if (next === "\\") {
+        i += 2;
+        if (buf && !/\s$/.test(buf)) buf += " ";
+        continue;
+      }
+      const eol = content.indexOf("\n", i);
+      const end = eol === -1 ? len : eol;
+      const args = content.slice(i + 1, end);
+      // A doubled backslash resumes SQL on this line, unless it is inside a quoted psql argument.
+      const separator = /^(?:'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[^'\x60\\]|\\[^\\])*?(\\\\)/.exec(args);
+      const command = separator ? args.slice(0, separator[0].length - 2) : args;
+      i = separator ? i + 1 + separator[0].length : end;
+      if (/^(?:g|gx|gexec|gset|crosstabview)(?=\s|$)/.test(command)) {
+        if (isCopyFromStdin(finishStatement())) skipCopyData();
+      } else if (/^copy\s/i.test(command) && isCopyFromStdin(command)) {
+        skipCopyData();
+      } else if (buf && !/\s$/.test(buf)) {
+        buf += " ";
+      }
+      continue;
     }
 
     if (!buf && ch !== ";") {
@@ -112,16 +152,16 @@ export function splitSqlStatements(content = "") {
         const c = content[i];
         if (c === "\n") line++;
         buf += c;
+        if (c === "\\" && i + 1 < len) {
+          if (content[i + 1] === "\n") line++;
+          buf += content[i + 1];
+          i += 2;
+          continue;
+        }
         if (c === "'") {
-          // Check for '' escape or \' escape
           if (content[i + 1] === "'") {
             buf += "'";
             i += 2;
-            continue;
-          }
-          if (content[i - 1] === "\\") {
-            // Escaped in MySQL syntax
-            i++;
             continue;
           }
           i++;
@@ -140,14 +180,16 @@ export function splitSqlStatements(content = "") {
         const c = content[i];
         if (c === "\n") line++;
         buf += c;
+        if (c === "\\" && i + 1 < len) {
+          if (content[i + 1] === "\n") line++;
+          buf += content[i + 1];
+          i += 2;
+          continue;
+        }
         if (c === '"') {
           if (content[i + 1] === '"') {
             buf += '"';
             i += 2;
-            continue;
-          }
-          if (content[i - 1] === "\\") {
-            i++;
             continue;
           }
           i++;
@@ -166,14 +208,16 @@ export function splitSqlStatements(content = "") {
         const c = content[i];
         if (c === "\n") line++;
         buf += c;
+        if (c === "\\" && i + 1 < len) {
+          if (content[i + 1] === "\n") line++;
+          buf += content[i + 1];
+          i += 2;
+          continue;
+        }
         if (c === "`") {
           if (content[i + 1] === "`") {
             buf += "`";
             i += 2;
-            continue;
-          }
-          if (content[i - 1] === "\\") {
-            i++;
             continue;
           }
           i++;
@@ -186,13 +230,9 @@ export function splitSqlStatements(content = "") {
 
     // 7. Semicolon: statement terminator
     if (ch === ";") {
-      const trimmed = buf.trim();
-      if (trimmed) {
-        statements.push({ text: trimmed, line: stmtStartLine });
-      }
-      buf = "";
-      stmtStartLine = line;
+      const text = finishStatement();
       i++;
+      if (isCopyFromStdin(text)) skipCopyData();
       continue;
     }
 
@@ -206,6 +246,12 @@ export function splitSqlStatements(content = "") {
   }
 
   return statements;
+}
+
+function isCopyFromStdin(text) {
+  if (!/^COPY\s/i.test(text)) return false;
+  // Ignore quoted names and strings when looking for the COPY source.
+  return /\bFROM\s+STDIN\b/i.test(text.replace(/'(?:''|\\.|[^'\\])*'|"(?:""|\\.|[^"\\])*"/g, '""'));
 }
 
 /**

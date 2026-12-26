@@ -7,20 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Report edits to Helm helper templates and same-size edits to oversized files in two-folder checks.
+### Upgrading
+
+- An old baseline can undercount issues the current check recognizes. If the current count is above the recorded
+  count and the PR adds no issues for that rule, the check reports one advisory. Run `archtour baseline .` and
+  commit `.archtour/baseline.json` to record the current counts and Archtour version. If a PR increases the count
+  over the base revision, the ratchet reports both counts and still blocks according to the rule level.
+- SQL `RENAME COLUMN` produces the `sql-no-rename` warning even when `no-db-field-removed` is configured as hard.
+- The default policy now blocks IPv6 public port bindings in Compose, Kubernetes `hostIPC`, SQL `DELETE` without
+  `WHERE` inside `WITH`, and protobuf fields that change from singular to repeated.
+
+### Changed scan coverage
+
+- Report edits to Helm helper templates and same-size edits to oversized files in both comparison modes.
 - Report added, edited, or removed non-template Helm chart files as not checked in two-folder comparisons.
-- Report edits to non-template files or files over the size cap already skipped in base as advisory `file-not-checked`, subject to the base policy. Edits to files skipped as Helm templates still block by default.
+- A changed file that was skipped or could not be parsed in either revision now needs a human, even when the
+  coverage rule is off. The PR report names the reason for each reported skip.
+- A file over the size cap in both revisions gets advisory `file-not-checked`, subject to the base policy.
+  Edits to files skipped as Helm templates still block by default.
 
 ### Fixed: dangerous changes that passed
-- Warn when an existing OpenAPI or Swagger request field gains tighter validation limits or changes its pattern or format.
+- Warn when an existing OpenAPI or Swagger request field gains tighter validation limits or changes its pattern or
+  format, or when an optional OpenAPI request body becomes required.
+- OpenAPI tracks same-name parameters by location and name, so a query parameter and a header of the same name
+  are checked independently.
 - Warn once per changed OpenAPI or Swagger file when the request comparison reaches its 1,000-field cap and leaves fields unchecked. Group findings by named schema field and list the affected operations. Describe changed patterns as potentially refusing previously accepted values.
-- Compose resolves interpolated ports, privileged mode, host networking, capabilities and volumes, including nested defaults.
+- Compose resolves interpolated ports, privileged mode, host networking and volumes, including nested defaults.
 - A malformed OpenAPI JSON file is handed to the facts parser instead of dropped by discovery, so it reports `parse-error-head` or the base `file-not-checked` coverage notice instead of looking like removed routes.
 - A base file with a recorded parse error no longer counts as checked when it is a member of a GraphQL folder, so the base coverage `file-not-checked` notice is emitted.
 - A parse error no longer hides removals from independent files in the same folder. GraphQL schemas and replayed SQL migrations still account for errors across their folder.
 - Helm: when a chart changes, charts that use it through a local `file://` dependency are rendered too.
 - `--cache-dir`: two files with the same content no longer share facts that depend on the path (a dev and a production
-  Compose file).
+  Compose file). Cache entries from other extraction code are rebuilt, even when the package version is the same.
 - Kubernetes files are recognised by their content. A `services:` line in a text, a file name such as `swagger-ui.yaml` or
   `composer-worker.yaml`, or `{{ ... }}` inside ConfigMap or Secret data no longer hides a manifest from the check.
 - Kubernetes: pod specs in other kinds (Argo `Rollout`, Knative `Service`, operator resources) are checked for settings that
@@ -47,6 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   column with a constant non-NULL default, which gives every existing row the same value.
 - SQL: `sql-update-without-where` warns when an UPDATE in a new migration can overwrite every row. Updates to tables
   created in the same change and backfills that only write columns added in the same change are exempt.
+  A partial backfill can still warn when existing rows can violate a subsequent constraint.
+- SQL statements after psql commands are checked, including statements after an inline COPY data block.
 
 ### Fixed: harmless changes that were blocked
 - SQL: a `LATEST.sql` that shows the present schema beside the migration steps is no longer read as an edited step.
@@ -67,6 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Kubernetes: a container without mounts is not reported for a hostPath volume that another container of the pod mounts.
 
 ### Changed
+- `check --help` lists `--owner-teams` and `--override-permission`.
 - `--changed-from` lists, as advisory `file-not-checked`, changed files that cannot be read: migrations written in code, SQL with
   a drop outside the known folders, and Helm values for a chart that is not in the repository. The exit code does not change.
 - Exceptions accept an optional `file:` glob, so an exception for `dev/**` does not cover the same resource name in `prod/`.

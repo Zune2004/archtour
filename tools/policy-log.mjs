@@ -220,6 +220,7 @@ function parseBaselineContent(content) {
     : doc;
   const map = new Map();
   for (const [key, value] of Object.entries(data)) {
+    if (key === "archtourVersion") continue;
     if (typeof value !== "number" || !Number.isFinite(value)) {
       return { error: `baseline count for "${key}" must be a number` };
     }

@@ -803,8 +803,8 @@ export function extractFacts(files = [], opts = {}) {
     if (!f || typeof f !== "object") continue;
     const filePath = f.path || "unknown";
     if (f.skipped) {
-      skipped.push({ path: filePath, reason: f.reason, fingerprint: f.fingerprint || null, helmChart: f.helmChart === true });
-      errors.push({ file: filePath, message: f.reason, reason: f.reason, skipped: true });
+      skipped.push({ path: filePath, reason: f.reason, fingerprint: f.fingerprint || null, helmChart: f.helmChart === true, folderSkip: f.folderSkip === true, coverageOnly: f.coverageOnly === true });
+      if (!f.coverageOnly) errors.push({ file: filePath, message: f.reason, reason: f.reason, skipped: true });
       continue;
     }
 
@@ -834,10 +834,12 @@ export function extractFacts(files = [], opts = {}) {
       }
     }
     const maxAllowed = isTf ? Math.max(50 * 1024 * 1024, getMaxFileBytes()) : getMaxFileBytes();
-    if (typeof content === "string" && Buffer.byteLength(content, "utf8") > maxAllowed) {
+    const byteLength = f.byteLength ?? Buffer.byteLength(content, "utf8");
+    if (byteLength > maxAllowed) {
       const capMb = isTf ? Math.max(50, getMaxFileMb()) : getMaxFileMb();
-      const reason = `File size exceeds ${capMb} MB limit (${(Buffer.byteLength(content, "utf8") / (1024 * 1024)).toFixed(1)} MB)`;
-      skipped.push({ path: filePath, reason, fingerprint: `size:${Buffer.byteLength(content, "utf8")}` });
+      const reason = 'File size exceeds ' + capMb + ' MB limit (' + (byteLength / (1024 * 1024)).toFixed(1) + ' MB)';
+      const fingerprint = f.fingerprint ?? crypto.createHash("sha256").update(content).digest("hex");
+      skipped.push({ path: filePath, reason, fingerprint });
       errors.push({ file: filePath, message: reason, reason, skipped: true });
       continue;
     }

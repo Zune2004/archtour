@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { isUtf8 } from "node:buffer";
 import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
@@ -129,13 +130,13 @@ export function classifyYaml(filePath, content, object = null) {
   return null;
 }
 
-export function isHelmTemplate(filePath, content, fullPath = null, rootDir = null, ignoreCharts = null) {
+export function isHelmTemplate(filePath, content, fullPath = null, rootDir = null, ignoreCharts = null, checkChartAncestor = true) {
   // No template syntax = plain YAML, wherever it lives.
   if (typeof content !== "string" || !content.includes("{{")) return false;
   const norm = (fullPath || filePath || "").replace(/\\/g, "/");
   const parts = norm.split("/");
   const templatesIdx = parts.lastIndexOf("templates");
-  if (templatesIdx !== -1 && templatesIdx < parts.length - 1 &&
+  if (checkChartAncestor && templatesIdx !== -1 && templatesIdx < parts.length - 1 &&
       hasChartAncestor(fullPath || filePath, rootDir, ignoreCharts)) return true;
 
   // Ignore YAML comments without changing offsets into the original source.
@@ -214,6 +215,22 @@ export function isCandidateSource(filePath, opts = {}) {
   if (isUserIgnored) return false;
 
   return isCandidateFile(filename, norm, norm);
+}
+
+export function unreadableContentReason(bytes) {
+  if ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff)) {
+    return "UTF-16 file: save it as UTF-8 to have it checked";
+  }
+  if (bytes.includes(0)) return "Binary file: use a UTF-8 text file to have it checked";
+  if (!isUtf8(bytes)) return "Invalid UTF-8 encoding: save it as UTF-8 to have it checked";
+  return null;
+}
+
+export function skippedSource(filePath, fullPath, reason, bytes) {
+  return {
+    path: filePath, fullPath, content: "", skipped: true, reason,
+    fingerprint: bytes === undefined ? null : crypto.createHash("sha256").update(bytes).digest("hex")
+  };
 }
 
 function oversizedFingerprint(fullPath, size) {
@@ -638,6 +655,56 @@ export function scanRepo(dir = ".", opts = {}) {
   };
 }
 
+export function classifyDiscoveredSource(relPath, fullPath, content, { isHelper = false, rootDir = null, chartRoot } = {}) {
+  const file = { path: relPath, fullPath, content };
+  const filename = path.basename(relPath);
+  const isYaml = /\.ya?ml$/i.test(filename);
+  const yamlKind = isYaml ? classifyYaml(relPath, content) : null;
+  if (yamlKind === "Services") return { ...file, kind: yamlKind };
+
+  if (!isHelper && !yamlKind &&
+      (/\.prisma$/i.test(filename) || (/model\s+[A-Za-z0-9_-]+\s*\{/i.test(content) && !/version\s*:/i.test(content)))) {
+    return { ...file, kind: "Database" };
+  }
+
+  if (isHelper || isYaml) {
+    const inChartTemplates = chartRoot != null && relPath.startsWith(chartRoot === "." ? "templates/" : chartRoot + "/templates/");
+    // A snapshot supplies its own chart ancestry, independently of the working tree.
+    const template = chartRoot === undefined
+      ? isHelmTemplate(relPath, content, fullPath, rootDir)
+      : (inChartTemplates && content.includes("{{")) || isHelmTemplate(relPath, content, null, null, null, false);
+    if (isHelper || template) {
+      const reason = "Helm template: render with `helm template` and scan the output";
+      const helmChart = chartRoot === undefined ? hasChartAncestor(fullPath, rootDir) : chartRoot !== null;
+      return { ...skippedSource(relPath, fullPath, reason, content), helmChart };
+    }
+    return yamlKind ? { ...file, kind: yamlKind } : undefined;
+  }
+
+  if (/\.json$/i.test(filename)) {
+    const head4k = content.slice(0, 4096);
+    const hasTfTokens = head4k.includes('"format_version"') && head4k.includes('"terraform_version"');
+    let doc;
+    try {
+      doc = JSON.parse(content);
+    } catch {
+      if (/^(?:openapi.*|swagger.*)\.json$/i.test(filename) || /"openapi"\s*:|"swagger"\s*:/i.test(content)) {
+        return { ...file, kind: "API" };
+      }
+      return hasTfTokens ? { ...file, kind: "Terraform" } : undefined;
+    }
+    if (doc && typeof doc === "object" && !Array.isArray(doc)) {
+      if ("openapi" in doc || "swagger" in doc) return { ...file, kind: "API" };
+      if (hasTfTokens && isTerraformPlanJson(relPath, doc)) return { ...file, kind: "Terraform" };
+    }
+    return;
+  }
+
+  if (isSqlMigrationCandidate(relPath, fullPath, filename)) return { ...file, kind: "Database" };
+  if (/\.(?:graphql|gql|graphqls)$/i.test(filename)) return { ...file, kind: "GraphQL" };
+  if (/\.proto$/i.test(filename)) return { ...file, kind: "Protobuf" };
+}
+
 export function discoverFiles(dir = ".", opts = {}) {
   const rootDir = path.resolve(dir);
   if (!fs.existsSync(rootDir)) {
@@ -699,7 +766,7 @@ export function discoverFiles(dir = ".", opts = {}) {
   let truncationReason = null;
   let defaultIgnoredDirsCount = 0;
 
-  function walk(currentDir, depth, chartDir = null) {
+  function walk(currentDir, depth, chartDir = null, defaultSkip = null) {
     if (depth > maxDepth || fileLimitReached) return;
 
     let entries;
@@ -737,7 +804,8 @@ export function discoverFiles(dir = ".", opts = {}) {
       const fullPath = path.join(currentDir, entry.name);
 
       if (entry.isDirectory()) {
-        if (shouldSkipDir(entry.name)) continue;
+        const alwaysSkipped = shouldSkipDir(entry.name);
+        if (alwaysSkipped && (!opts.collectSkippedCandidates || entry.name.startsWith("."))) continue;
 
         const relDir = path.relative(rootDir, fullPath).replace(/\\/g, "/");
 
@@ -762,27 +830,29 @@ export function discoverFiles(dir = ".", opts = {}) {
           DEFAULT_TEST_DIR_NAMES.has(entry.name.toLowerCase())
         );
 
-        if (isDefaultTestDir) {
+        if (alwaysSkipped || isDefaultTestDir) {
           const hasUserIgnoreUnderDir = normalizedUserIgnores.some(p => p.startsWith(relDir + "/"));
-          if (!hasUserIgnoreUnderDir) {
+          if (alwaysSkipped || !hasUserIgnoreUnderDir) {
             defaultIgnoredDirsCount++;
             skipped.push({
               path: relDir,
               reason: "default-ignored"
             });
             ignored.push(relDir);
+            if (!opts.collectSkippedCandidates) continue;
+            if (depth < maxDepth) walk(fullPath, depth + 1, null, defaultSkip || entry.name);
             continue;
           }
         }
 
         if (depth < maxDepth) {
-          walk(fullPath, depth + 1, chartDir);
+          walk(fullPath, depth + 1, chartDir, defaultSkip);
         }
-      } else if (entry.isFile()) {
+      } else if (entry.isFile() || entry.isSymbolicLink()) {
         const filename = entry.name;
         const relPath = path.relative(rootDir, fullPath).replace(/\\/g, "/");
 
-        if (chartDir !== null && !relPath.startsWith(templatePrefix) &&
+        if (!defaultSkip && chartDir !== null && !relPath.startsWith(templatePrefix) && /\.(?:ya?ml|json|tpl|tgz)$/i.test(filename) &&
           !normalizedUserIgnores.some(pattern => pattern === relPath || pattern === filename)) {
           chartInputs.set(relPath, chartDir);
         }
@@ -791,17 +861,33 @@ export function discoverFiles(dir = ".", opts = {}) {
         if (!isHelper && !isCandidateFile(filename, relPath, fullPath)) continue;
         if (isHelper && normalizedUserIgnores.some(pattern => pattern === relPath || pattern === filename)) continue;
 
+        if (defaultSkip) {
+          const reason = 'in a folder Archtour skips by default (' + defaultSkip + '/); use --include-tests or the paths input to check it';
+          files.push({ ...skippedSource(relPath, fullPath, reason), folderSkip: true });
+          continue;
+        }
+
         candidateCount++;
         if (candidateCount > maxCandidates) {
           truncated = true;
           unexaminedCount++;
+          if (opts.collectSkippedCandidates) {
+            files.push({ ...skippedSource(relPath, fullPath, "candidate file limit reached; raise --max-files"), coverageOnly: true });
+          }
           continue;
         }
 
         let stat;
         try {
+          if (entry.isSymbolicLink()) {
+            const file = skippedSource(relPath, fullPath, "symbolic link: link targets are not read", fs.readlinkSync(fullPath));
+            files.push(file);
+            skipped.push({ path: relPath, reason: file.reason });
+            continue;
+          }
           stat = fs.statSync(fullPath);
         } catch (err) {
+          files.push(skippedSource(relPath, fullPath, err.message));
           skipped.push({ path: relPath, reason: err.message });
           continue;
         }
@@ -847,92 +933,24 @@ export function discoverFiles(dir = ".", opts = {}) {
 
         let content;
         try {
-          content = fs.readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "");
+          const bytes = fs.readFileSync(fullPath);
+          const reason = unreadableContentReason(bytes);
+          if (reason) {
+            files.push(skippedSource(relPath, fullPath, reason, bytes));
+            skipped.push({ path: relPath, reason });
+            continue;
+          }
+          content = bytes.toString("utf8").replace(/^\uFEFF/, "");
         } catch (err) {
+          files.push(skippedSource(relPath, fullPath, err.message));
           skipped.push({ path: relPath, reason: err.message, error: err.message });
           parseErrors.push({ path: relPath, error: err.message });
           continue;
         }
 
-        const isYaml = /\.ya?ml$/i.test(filename);
-        const yamlKind = isYaml ? classifyYaml(relPath, content) : null;
-
-        if (yamlKind === "Services") {
-          files.push({ path: relPath, fullPath, content, kind: yamlKind });
-          continue;
-        }
-
-        if (!isHelper && !yamlKind &&
-            (/\.prisma$/i.test(filename) || (/model\s+[A-Za-z0-9_-]+\s*\{/i.test(content) && !/version\s*:/i.test(content)))) {
-          files.push({ path: relPath, fullPath, content, kind: "Database" });
-          continue;
-        }
-
-        if (isHelper || isYaml) {
-          if (isHelper || isHelmTemplate(relPath, content, fullPath, rootDir)) {
-            const reason = "Helm template: render with `helm template` and scan the output";
-            const helmChart = hasChartAncestor(fullPath, rootDir);
-            skipped.push({ path: relPath, reason, helmChart });
-            files.push({
-              path: relPath,
-              fullPath,
-              content: "",
-              skipped: true,
-              reason,
-              helmChart,
-              fingerprint: crypto.createHash("sha1").update(content).digest("hex")
-            });
-          } else if (yamlKind) {
-            files.push({ path: relPath, fullPath, content, kind: yamlKind });
-          }
-          continue;
-        }
-
-        // OpenAPI JSON & Terraform Plan JSON
-        if (/\.json$/i.test(filename)) {
-          const head4k = content.slice(0, 4096);
-          const hasTfTokens = head4k.includes('"format_version"') && head4k.includes('"terraform_version"');
-
-          let doc;
-          try {
-            doc = JSON.parse(content);
-          } catch (err) {
-            if (/^(?:openapi.*|swagger.*)\.json$/i.test(filename) || /"openapi"\s*:|"swagger"\s*:/i.test(content)) {
-              // Hand the malformed OpenAPI candidate to the facts parser so it records a parse error
-              // instead of silently dropping the file from route comparison and base coverage.
-              files.push({ path: relPath, fullPath, content, kind: "API" });
-            } else if (hasTfTokens) {
-              files.push({ path: relPath, fullPath, content, kind: "Terraform" });
-            }
-            continue;
-          }
-          if (doc && typeof doc === "object" && !Array.isArray(doc)) {
-            if ("openapi" in doc || "swagger" in doc) {
-              files.push({ path: relPath, fullPath, content, kind: "API" });
-            } else if (hasTfTokens && isTerraformPlanJson(relPath, doc)) {
-              files.push({ path: relPath, fullPath, content, kind: "Terraform" });
-            }
-          }
-          continue;
-        }
-
-        // 5. SQL Migrations
-        if (isSqlMigrationCandidate(relPath, fullPath, filename)) {
-          files.push({ path: relPath, fullPath, content, kind: "Database" });
-          continue;
-        }
-
-        // GraphQL
-        if (/\.(?:graphql|gql|graphqls)$/i.test(filename)) {
-          files.push({ path: relPath, fullPath, content, kind: "GraphQL" });
-          continue;
-        }
-
-        // Protobuf
-        if (/\.proto$/i.test(filename)) {
-          files.push({ path: relPath, fullPath, content, kind: "Protobuf" });
-          continue;
-        }
+        const file = classifyDiscoveredSource(relPath, fullPath, content, { isHelper, rootDir });
+        if (file?.skipped) skipped.push({ path: relPath, reason: file.reason, helmChart: file.helmChart });
+        if (file) files.push(file);
       }
     }
   }

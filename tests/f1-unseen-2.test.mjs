@@ -93,7 +93,7 @@ test("B: 150 charts read their dependency metadata in one batch only when a char
   const touched = await changed.findTouchedCharts(".", "base", ["charts/chart-0/values.yaml"], "head", chartTrees);
   const elapsed = performance.now() - start;
   assert.deepEqual(touched, [
-    { dir: "charts/chart-0", atBase: true, atHead: true },
+    { dir: "charts/chart-0", atBase: true, atHead: true, dependents: ["charts/chart-1"] },
     { dir: "charts/chart-1", atBase: true, atHead: true }
   ]);
   assert.deepEqual(reads, [files.map(file => `base:${file}`).concat(files.map(file => `head:${file}`))]);

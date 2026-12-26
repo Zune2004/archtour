@@ -1044,7 +1044,7 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
   const skippedList = [];
   if (Array.isArray(headFacts?.skipped)) {
     for (const s of headFacts.skipped) {
-      if (s && !s.noticeOnly) skippedList.push({
+      if (s && !s.noticeOnly && !s.coverageOnly) skippedList.push({
         file: s.path || s.file,
         reason: s.reason || s.message,
         helmChart: s.helmChart === true,
@@ -1837,8 +1837,9 @@ export function diffPolicy(baseDir, headDir, opts = {}) {
 
   const allBaselineKeys = new Set([...Object.keys(baseCounts), ...Object.keys(headCounts)]);
   for (const ruleId of allBaselineKeys) {
-    const bCount = baseCounts[ruleId] || 0;
-    const hCount = headCounts[ruleId] || 0;
+    if (ruleId === "archtourVersion") continue;
+    const bCount = Number.isFinite(baseCounts[ruleId]) ? baseCounts[ruleId] : 0;
+    const hCount = Number.isFinite(headCounts[ruleId]) ? headCounts[ruleId] : 0;
     const ruleOwners = findRuleOwners(ruleId);
     if (hCount > bCount) {
       loosening.push({
@@ -1986,6 +1987,7 @@ export function formatMarkdownReport(findingsArg = [], optsArg = {}) {
     : "Needs a human: no";
 
   const sections = [headerVerdict, needsHumanLine];
+  if (opts.baselineAdvisory) sections.push("\n" + mdText(opts.baselineAdvisory, 300));
 
   if (opts.celebrations && opts.celebrations.length > 0) {
     sections.push("\n" + opts.celebrations.join("\n"));
@@ -2082,13 +2084,13 @@ export function formatMarkdownReport(findingsArg = [], optsArg = {}) {
       if (file === "(other changed files)" && s.message) {
         pathParts.push(`- ${mdText(s.message)}`);
       } else {
-        pathParts.push(`- ${codeSpan(formatFindingLocation(s))}`);
+        pathParts.push('- ' + codeSpan(formatFindingLocation(s)) + ': ' + mdText(s.detail || s.message, 1000));
       }
     }
     if (skipNotices.length > 50) {
       pathParts.push(`- ... and ${skipNotices.length - 50} more (see the job log)`);
     }
-    sections.push(`\n<details><summary>ℹ️ ${label} (folders skipped by default)</summary>\n\n${pathParts.join("\n")}\n\n</details>`);
+    sections.push(`\n<details><summary>ℹ️ ${label}</summary>\n\n${pathParts.join("\n")}\n\n</details>`);
   }
 
   if (overriddenFindings.length > 0) {

@@ -47,6 +47,14 @@ A second, independent draw of 76 changes from five other repositories (ory/krato
 Known blind spots in SQL, silent today:
 
 - `ADD PRIMARY KEY` on an existing column, `EXCLUDE` constraints, `VALIDATE CONSTRAINT`, and a CHECK that is dropped and added again with a tighter condition.
+- Procedural SQL inside `DO $$` blocks and SQL inside MySQL executable comments such as `/*!40000 ... */`.
+- `DELETE ... WHERE true` can delete every row without triggering the missing-WHERE rule.
+
+A backslash right before a closing quote is read as an escape, as in MySQL and `E'...'`. In standard PostgreSQL strings it is plain text, so statements after `'C:\'` can be missed.
+The SQL scanner does not read the file named by a psql `\i`, `\ir`, or `\include` command.
+
+Other known gaps: Docker Compose `cap_add: [ALL]`, `pid: host`, and host-root bind mounts such as `/:/host` may pass without a finding.
+Deleting a whole `.proto` file can also pass without a finding.
 
 Known false blocks in SQL: SQLite table rebuilds that change a column while copying, use `INSERT OR IGNORE`, or go through a temporary backup table.
 

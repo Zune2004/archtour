@@ -417,7 +417,10 @@ test("baseline with one finding fixed and a new one of the same rule reports the
   const baselineRun = spawnSync(process.execPath, [CLI, "baseline", dir], { encoding: "utf8" });
   assert.equal(baselineRun.status, 0, baselineRun.stderr);
   const baselineFile = path.join(dir, ".archtour", "baseline.json");
-  assert.deepEqual(JSON.parse(fs.readFileSync(baselineFile, "utf8")), { "no-host-network": 1 });
+  const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.deepEqual(JSON.parse(fs.readFileSync(baselineFile, "utf8")), {
+    archtourVersion: pkg.version, "no-host-network": 1
+  });
 
   // old finding is fixed, a new finding of the same rule appears on another resource
   fs.writeFileSync(file, "services:\n  new:\n    image: nginx\n    network_mode: host\n");
