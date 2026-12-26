@@ -106,10 +106,10 @@ test("an edited Helm helper template must block like an edited YAML template", a
   assertVerdict(await check(t, base, head), 2, [blocking(helper)]);
 });
 
-test("an already oversized file edited to the same byte length still produces an advisory", async t => {
+test("an already oversized file edited to the same byte length blocks", async t => {
   const changed = oversized.replace("nginx:1.20", "nginx:1.21");
   assert.equal(Buffer.byteLength(changed), Buffer.byteLength(oversized));
   assert.notEqual(changed, oversized);
   const report = await check(t, { [composeFile]: oversized }, { [composeFile]: changed }, sizeFlags);
-  assertVerdict(report, 0, [advisory(composeFile)]);
+  assertVerdict(report, 2, [blocking(composeFile)]);
 });

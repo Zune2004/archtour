@@ -125,7 +125,7 @@ and `import` (newline-separated "tool:path" pairs for importing Squawk, oasdiff 
 
 `needs-human` says whether a PR can merge without a person. It is `true` when the PR changes a migration or schema
 Archtour reads (SQL, ClickHouse, Prisma), an API contract (OpenAPI, GraphQL, proto), a CI workflow or the
-`.archtour/` policy, when it has a blocking finding (also an overridden one), or when the check did not finish. Only
+`.archtour/` policy, when it has a blocking finding (also an overridden one), when a changed file could not be read, or when the check did not finish. Only
 the folder Archtour checks counts (the Action's `paths`). It never changes the verdict. Merge only when it is `false`,
 and turn auto-merge off again when a later push needs a human (the job needs `contents: write`, `pull-requests: write`):
 
@@ -219,7 +219,7 @@ For large monorepos and enterprise codebases:
 - **Use the PR fast path (`--changed-from`):** The default Action and CLI `--changed-from <base>` inspects only files modified in the PR without walking the full tree.
 - **Candidate limits (`--max-files`):** Full-tree scans (`check` and `baseline`) default to 20,000 candidate files. Scans hitting the cap fail closed: `check` emits a `hard` finding `scan-truncated` ("N candidate files were not checked; raise --max-files"), which is not adjustable and cannot be overridden; `baseline` exits 3 to prevent recording incomplete baselines. The fix is to raise `--max-files <n>`.
 - **File size cap (`--max-file-size <MB>`):** files over 5 MB are not parsed (Terraform plan JSON: 50 MB). Raise it for large
-  generated specs. An edit to a file over the cap in both revisions gets an advisory `file-not-checked` and `Needs a human: yes`, even if the file size is unchanged.
+  generated specs. An edit to a file over the cap blocks with `changed-file-not-checked` (exit 2) and gives `Needs a human: yes`, also when both revisions are over the cap or the file size is unchanged.
 - **What is slow:** Touching very large migration folders (thousands of migration files in a single directory) requires git history inspection across that directory. Keep migration directories partitioned by service or domain where possible.
 - **One approver per PR run:** Override resolution accepts the latest valid comment from the most recent user who applied the `archtour-override` label. When multiple team rules are touched, the overriding user must belong to all required owner teams, or changes should be split across PRs.
 
@@ -240,7 +240,7 @@ Known gaps (the check does not see these changes):
 
 ## Files it cannot read
 
-A new or edited unreadable file with no base skip or successful base parse gets a soft `changed-file-not-checked` finding. Edits to Helm templates still block. A change to an oversized file in both revisions or a candidate in a folder skipped by default gets an advisory `file-not-checked`. In Git mode with `--render-helm off`, an edit to a chart's `values.yaml` can block with `changed-file-not-checked`. If the file parsed in base, a new skip also triggers soft `parse-error-head`. When either revision records a changed file as unread, the report says `Needs a human: yes` even if the corresponding rule is off. If you render Helm charts and scan the output in another step, lower `changed-file-not-checked` to `advisory` in the base branch's `.archtour/rules.yml` (see [GUARDRAILS 8.7](https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#file-not-checked)).
+A new or edited unreadable file with no base skip or successful base parse gets a soft `changed-file-not-checked` finding. Edits to Helm templates still block. A changed file that is oversized, UTF-16 or binary in both revisions blocks in the same way. A changed candidate in a folder skipped by default gets an advisory `file-not-checked`. In Git mode with `--render-helm off`, an edit to a chart's `values.yaml` can block with `changed-file-not-checked`. If the file parsed in base, a new skip also triggers soft `parse-error-head`. When either revision records a changed file as unread, the report says `Needs a human: yes` even if the corresponding rule is off. If you render Helm charts and scan the output in another step, lower `changed-file-not-checked` to `advisory` in the base branch's `.archtour/rules.yml` (see [GUARDRAILS 8.7](https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#file-not-checked)).
 
 ## How it compares
 

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   count and the PR adds no issues for that rule, the check reports one advisory. Run `archtour baseline .` and
   commit `.archtour/baseline.json` to record the current counts and Archtour version. If a PR increases the count
   over the base revision, the ratchet reports both counts and still blocks according to the rule level.
+  The pull request that refreshes the baseline changes a policy file, so it exits 2 itself and needs an override.
 - SQL `RENAME COLUMN` produces the `sql-no-rename` warning even when `no-db-field-removed` is configured as hard.
 - The default policy now blocks IPv6 public port bindings in Compose, Kubernetes `hostIPC`, SQL `DELETE` without
   `WHERE` inside `WITH`, and protobuf fields that change from singular to repeated.
@@ -23,8 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Report added, edited, or removed non-template Helm chart files as not checked in two-folder comparisons.
 - A changed file that was skipped or could not be parsed in either revision now needs a human, even when the
   coverage rule is off. The PR report names the reason for each reported skip.
-- A file over the size cap in both revisions gets advisory `file-not-checked`, subject to the base policy.
-  Edits to files skipped as Helm templates still block by default.
+- An edit to a file that is over the size cap, UTF-16 or binary in both revisions still blocks with
+  `changed-file-not-checked` (exit 2), now also when the edit keeps the byte size. Only edits to chart files that are
+  not templates, in a Helm chart already not rendered in the base, are lowered to advisory `file-not-checked`. A moved
+  submodule or symbolic link that the base already has gets the same notice.
 
 ### Fixed: dangerous changes that passed
 - Warn when an existing OpenAPI or Swagger request field gains tighter validation limits or changes its pattern or
@@ -66,7 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SQL: `sql-update-without-where` warns when an UPDATE in a new migration can overwrite every row. Updates to tables
   created in the same change and backfills that only write columns added in the same change are exempt.
   A partial backfill can still warn when existing rows can violate a subsequent constraint.
-- SQL statements after psql commands are checked, including statements after an inline COPY data block.
+- SQL statements after psql commands are checked, including statements after an inline COPY data block, `\;`, `\gdesc`
+  and `\watch`, and after the MySQL client's `\G`.
 
 ### Fixed: harmless changes that were blocked
 - SQL: a `LATEST.sql` that shows the present schema beside the migration steps is no longer read as an edited step.

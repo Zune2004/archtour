@@ -1,5 +1,4 @@
 import crypto from "node:crypto";
-import { isUtf8 } from "node:buffer";
 import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
@@ -217,19 +216,25 @@ export function isCandidateSource(filePath, opts = {}) {
   return isCandidateFile(filename, norm, norm);
 }
 
+// Other bytes that are not UTF-8 (a Latin-1 comment) are read with replacement characters, so the rules still run.
 export function unreadableContentReason(bytes) {
   if ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff)) {
     return "UTF-16 file: save it as UTF-8 to have it checked";
   }
   if (bytes.includes(0)) return "Binary file: use a UTF-8 text file to have it checked";
-  if (!isUtf8(bytes)) return "Invalid UTF-8 encoding: save it as UTF-8 to have it checked";
   return null;
+}
+
+// Ignores CRLF: with core.autocrlf an untouched file differs from its blob only in line ends.
+export function contentHash(bytes) {
+  const text = Buffer.isBuffer(bytes) ? bytes.toString("latin1") : bytes;
+  return crypto.createHash("sha256").update(text.replace(/\r\n/g, "\n"), Buffer.isBuffer(bytes) ? "latin1" : "utf8").digest("hex");
 }
 
 export function skippedSource(filePath, fullPath, reason, bytes) {
   return {
     path: filePath, fullPath, content: "", skipped: true, reason,
-    fingerprint: bytes === undefined ? null : crypto.createHash("sha256").update(bytes).digest("hex")
+    fingerprint: bytes === undefined ? null : contentHash(bytes)
   };
 }
 

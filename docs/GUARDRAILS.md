@@ -260,10 +260,15 @@ To prevent tech debt from increasing while avoiding mass-refactor blockers on le
 
 ```json
 {
+  "archtourVersion": "0.7.0",
   "no-host-network": 2,
   "no-all-interfaces-port-binding": 5
 }
 ```
+
+`archtourVersion` is the version that wrote the file. A baseline from another version may count less than the present
+check does. Then a pull request that adds no issue for a rule gets one advisory instead of a ratchet finding; refresh
+the baseline to clear it. The pull request with the new baseline changes a policy file, exits 2 and needs an override.
 
 > [!NOTE]
 > **Performance Cost**: When a baseline file exists, `archtour check` evaluates current-state ratchet counts across the repository to verify that existing violation counts have not increased. This requires extracting full current facts across the repository. In repositories without a baseline file, fast-path checks (`--changed-from`) skip this full-tree walk completely and evaluate only changed candidate files.
@@ -737,8 +742,12 @@ Candidate architecture files that cannot be scanned (e.g. Helm templates or file
     - id: changed-file-not-checked
       level: advisory
   ```
-- **Edited non-template file or file over the size cap already skipped in base:** `advisory` `file-not-checked`.
-  Edits to files skipped as Helm templates still block by default. Set `file-not-checked` to `off` in the base policy to suppress the advisory.
+- **Edited file that is over the size cap, UTF-16 or binary in both revisions:** blocking `soft` `changed-file-not-checked`,
+  as above: a removed route or column in it would pass unseen. Other text that is not UTF-8 (for example a Latin-1
+  comment) is read and checked.
+- **Edited chart file that is not a template, in a chart already not rendered in the base, or a changed submodule or
+  symbolic link the base already has:** `advisory` `file-not-checked`.
+  Edits to Helm templates still block by default. Set `file-not-checked` to `off` in the base policy to suppress the advisory.
 - **Unchanged file skipped in both revisions with the same fingerprint:** no finding in comparisons. A state scan reports `advisory` `file-not-checked`.
 - **Changed file in a folder skipped by default** (dot-folders, `build/`, `out/`, `dist/`, `target/`, `vendor/`, `test(s)/`,
   `e2e/`, `examples/`, `sample(s)/`): `advisory` `file-not-checked` naming the folder. Pass `--include-tests` (Action input
@@ -838,10 +847,11 @@ Archtour Guardrails integrates directly into GitHub Actions via `uses: Zune2004/
 The PR needs a human when a file it changes is a database source (a SQL or ClickHouse migration, including
 `--migration-dir` folders, or a Prisma schema), an API contract (OpenAPI, GraphQL or Protocol Buffers), a CI workflow
 (`.github/workflows/`, `.github/actions/`) or anything under `.archtour/`, or when it has a blocking (hard or soft)
-finding, also an overridden one. Only the files the PR changes count, not the rest of the repository; in `--state`
-mode only blocking findings count. Migrations Archtour does not read (for example Rails `db/migrate/*.rb` or Django
-`migrations/*.py`) and files outside the checked folder (the Action's `paths`) are not seen, so do not auto-merge on
-`needs-human` alone in those repositories. In the Action, a check that did not finish (exit 3 or a crash) sets
+finding, also an overridden one. It also needs a human when a changed file was not read (over the size cap, UTF-16,
+binary, a parse error, a symbolic link, a submodule, a folder skipped by default, a chart that was not rendered, or a
+migration written in code); the reason starts with `not read:`. Only the files the PR changes count, not the rest of the repository; in `--state`
+mode only blocking findings count. Files outside the checked folder (the Action's `paths`) are not seen, so do not
+auto-merge on `needs-human` alone in those repositories. In the Action, a check that did not finish (exit 3 or a crash) sets
 `needs-human=true` with the reason `check did not complete (exit N)` and `verdict=error`. `needs-human` never changes
 the verdict or the exit code. `--json` has it as `needsHuman: { value, reasons }`, and the markdown report has a line
 under the title: `Needs a human: yes (<first reason>)` or `Needs a human: no`. Adding and removing the label needs

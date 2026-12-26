@@ -128,14 +128,13 @@ test("A new unreadable Helm chart blocks", { skip: SKIP_HELM }, t => {
   );
 });
 
-test("An edited file already over the size cap is advisory", t => {
+test("An edited file already over the size cap blocks", t => {
   const run = runCheck(t, { [OVER_CAP_FILE]: ORIGINAL_OVER_CAP }, { [OVER_CAP_FILE]: EDITED_OVER_CAP }, SIZE_CAP);
 
-  assertOutcome(run, 0, ["file-not-checked"]);
+  assertOutcome(run, 2, ["changed-file-not-checked"]);
   const [finding] = run.findings;
   assert.equal(finding.source.file, OVER_CAP_FILE);
-  assert.equal(finding.level, "advisory");
-  assert.equal(finding.message.includes("already not checked in the base"), true, finding.message);
+  assert.equal(finding.level, "soft");
 });
 
 test("A new file over the size cap blocks", t => {
@@ -154,8 +153,8 @@ test("An unchanged unreadable file is silent", t => {
   assertOutcome(run, 0, []);
 });
 
-test("Base policy can turn off the advisory for an already skipped file", t => {
-  const policy = rulePolicy("file-not-checked", "off");
+test("Base policy can turn off the finding for an already skipped file", t => {
+  const policy = rulePolicy("changed-file-not-checked", "off");
   const run = runCheck(
     t,
     { ...policy, [OVER_CAP_FILE]: ORIGINAL_OVER_CAP },

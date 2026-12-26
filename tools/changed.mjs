@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { extractFacts } from "./facts.mjs";
-import { isCandidateFile, isCandidateSource, shouldSkipDir, DEFAULT_TEST_DIR_NAMES, unreadableContentReason, skippedSource, classifyDiscoveredSource } from "./scan.mjs";
+import { isCandidateFile, isCandidateSource, shouldSkipDir, DEFAULT_TEST_DIR_NAMES, contentHash, unreadableContentReason, skippedSource, classifyDiscoveredSource } from "./scan.mjs";
 import { isSqlMigrationCandidate, splitSqlStatements } from "./facts-sql.mjs";
 import { isGraphQLFile } from "./facts-graphql.mjs";
 import YAML from "yaml";
@@ -1190,7 +1190,7 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
     if (reason) return skippedSource(shown, fullPath, reason, bytes);
     const content = bytes.toString("utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
     const sha = computeBlobSha(bytes);
-    return { path: shown, fullPath, content, sha, byteLength: bytes.length, fingerprint: sha };
+    return { path: shown, fullPath, content, sha, byteLength: bytes.length, fingerprint: contentHash(bytes) };
   }
 
   function specialSource(shown, fullPath, mode) {

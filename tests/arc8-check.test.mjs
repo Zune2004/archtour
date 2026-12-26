@@ -123,18 +123,17 @@ for (const mode of ["git", "folder"]) {
     const flags = ["--max-file-size", "1"];
     const result = f.check(flags);
     const sizeReason = "File size exceeds 1 MB limit (1.0 MB)";
-    for (const file of Object.keys(updates)) coverage(result, 0, file, sizeReason);
+    for (const file of Object.keys(updates)) coverage(result, 2, file, sizeReason);
     assert.deepEqual(result.findings.map(x => [x.source.file, x.ruleId, x.level]).sort(),
-      Object.keys(updates).sort().map(file => [file, "file-not-checked", "advisory"]));
+      Object.keys(updates).sort().map(file => [file, "changed-file-not-checked", "soft"]));
     const markdown = f.check(flags, "markdown");
-    assert.equal(markdown.status, 0);
-    assert.ok(markdown.stdout.includes("- `openapi.yaml:1`: " + sizeReason), markdown.stdout);
+    assert.equal(markdown.status, 2);
+    assert.ok(markdown.stdout.includes(sizeReason), markdown.stdout);
   });
 
-  test(mode + " coverage: wrong encoding, binary, parse error and non-candidates", t => {
+  test(mode + " coverage: UTF-16, binary, parse error and non-candidates", t => {
     const f = fixture(t, mode, { "openapi.json": jsonAPI }, {
       "utf16.proto": Buffer.concat([Buffer.from([255, 254]), Buffer.from("syntax = 'proto3';", "utf16le")]),
-      "bad-encoding.proto": Buffer.from([0xff, 0x61]),
       "binary.yaml": Buffer.from([1, 0, 3]),
       "openapi.json": '{"openapi":"3.0.0","paths":',
       "source.js": Buffer.from([0, 1]),
@@ -142,11 +141,20 @@ for (const mode of ["git", "folder"]) {
     });
     const report = f.check();
     coverage(report, 2, "utf16.proto", "UTF-16 file: save it as UTF-8 to have it checked");
-    coverage(report, 2, "bad-encoding.proto", "Invalid UTF-8 encoding: save it as UTF-8 to have it checked");
     coverage(report, 2, "binary.yaml", "Binary file: use a UTF-8 text file to have it checked");
     assert.match(report.needsHuman.reasons.find(r => r.startsWith("not read: openapi.json")),
       /^not read: openapi\.json \(Failed to parse OpenAPI document in openapi\.json: [\s\S]+\)$/);
     assert.ok(report.needsHuman.reasons.every(reason => !/source\.js|notes\.txt/.test(reason)));
+  });
+
+  test(mode + " coverage: a Latin-1 comment does not switch the rules off", t => {
+    const latin = text => Buffer.from("# caf\xe9\n" + text, "latin1");
+    const service = "services:\n  web:\n    image: nginx:1.27\n";
+    const f = fixture(t, mode, { "compose.yaml": latin(service) }, { "compose.yaml": latin(service + "    privileged: true\n") });
+    assert.deepEqual(f.check().findings.map(x => x.ruleId), ["no-privileged-containers"]);
+    const migration = { "migrations/001.sql": "CREATE TABLE a (id INT);\n" };
+    const harmless = fixture(t, mode, migration, { "migrations/002.sql": Buffer.from("-- \xe9t\xe9\nCREATE TABLE b (id INT);\n", "latin1") });
+    assert.deepEqual(harmless.check().findings, []);
   });
 
   test(mode + " coverage: skipped folder, unread base, and an off policy", t => {
@@ -156,7 +164,7 @@ for (const mode of ["git", "folder"]) {
     assert.deepEqual(report.needsHuman.reasons, ["not read: fixtures/openapi.yaml (" + folderReason + ")"]);
     const off = ".archtour/rules.yml";
     const base = {
-      [off]: 'version: 1\nextends: [archtour:recommended]\nrules:\n  - id: file-not-checked\n    level: "off"\n',
+      [off]: 'version: 1\nextends: [archtour:recommended]\nrules:\n  - id: changed-file-not-checked\n    level: "off"\n',
       "openapi.yaml": oversized["openapi.yaml"]
     };
     for (const contents of [null, oversized["openapi.yaml"].replace("/r5", "/q5")]) {
@@ -191,6 +199,14 @@ for (const mode of ["git", "folder"]) {
   });
 }
 
+test("an oversized file that differs only in CRLF line ends is not a change", t => {
+  const file = "migrations/001.sql";
+  const text = "CREATE TABLE a (id INT);\n" + "-- pad\n".repeat(160000);
+  const f = fixture(t, "git", { [file]: text },
+    { [file]: text.replaceAll("\n", "\r\n"), "migrations/002.sql": "CREATE TABLE b (id INT);\n" });
+  assert.deepEqual(f.check(["--max-file-size", "1"]).findings, []);
+});
+
 test("git coverage: changed submodule with an ordinary directory name", t => {
   const f = fixture(t, "git", { "README.md": "example" }, {});
   const add = () => git(f.head, "update-index", "--add", "--cacheinfo", "160000," + git(f.head, "rev-parse", "HEAD") + ",component");
@@ -201,6 +217,11 @@ test("git coverage: changed submodule with an ordinary directory name", t => {
   const result = run(process.execPath, [cliPath, "check", f.head, "--changed-from", "HEAD", "--render-helm", "off", "--json"], f.root);
   assert.equal(result.status, 2, result.stderr);
   coverage(JSON.parse(result.stdout), 2, "component", "Git submodule: contents are not checked");
+  // Moving a submodule that the base already has is a notice, not a block.
+  git(f.head, "commit", "-qm", "add submodule");
+  add();
+  const moved = run(process.execPath, [cliPath, "check", f.head, "--changed-from", "HEAD", "--render-helm", "off", "--json"], f.root);
+  coverage(JSON.parse(moved.stdout), 0, "component", "Git submodule: contents are not checked");
 });
 
 test("git coverage: every file behind the 20-item notice cap needs review", t => {

@@ -22,6 +22,14 @@ export function splitSqlStatements(content = "") {
   let line = 1;
   let stmtStartLine = 1;
   let buf = "";
+  let gapEnd = -1;
+
+  // A comment or client command separates tokens. Looks at the source, not at the end of buf: testing buf after every
+  // append makes a long statement quadratic.
+  function gap(from, to) {
+    if (buf && from !== gapEnd && !/\s/.test(content[from - 1])) buf += " ";
+    i = gapEnd = to;
+  }
 
   function finishStatement() {
     const text = buf.trim();
@@ -53,9 +61,8 @@ export function splitSqlStatements(content = "") {
       if (eol === -1) {
         break;
       }
-      if (buf && !/\s$/.test(buf)) buf += " ";
+      gap(i, eol + 1);
       line++;
-      i = eol + 1;
       continue;
     }
 
@@ -70,8 +77,7 @@ export function splitSqlStatements(content = "") {
       line += nlCount;
 
       // A comment separates tokens: `DROP/**/TABLE orders;` must read as `DROP TABLE orders;`.
-      if (buf.length > 0 && !/\s$/.test(buf)) buf += " ";
-      i = endComment + 2;
+      gap(i, endComment + 2);
       continue;
     }
 
@@ -89,19 +95,31 @@ export function splitSqlStatements(content = "") {
         if (eol === -1) {
           break;
         }
-        if (buf && !/\s$/.test(buf)) buf += " ";
+        gap(i, eol + 1);
         line++;
-        i = eol + 1;
         continue;
       }
     }
 
     if (ch === "\\") {
       if (next === "\\") {
-        i += 2;
-        if (buf && !/\s$/.test(buf)) buf += " ";
+        gap(i, i + 2);
         continue;
       }
+      // `\;` ends a psql statement without sending it, `\G` ends a MySQL one; SQL goes on right after both.
+      if (next === ";" || (next === "G" && !/\w/.test(content[i + 2] || ""))) {
+        finishStatement();
+        i += 2;
+        continue;
+      }
+      // psql commands start with a small letter (or are \! \? \C \H \T). Anything else, like MySQL's NULL `\N`, is a value.
+      if (!/[a-z!?]/.test(next || "") && !(/[CHT]/.test(next || "") && !/\w/.test(content[i + 2] || ""))) {
+        if (!buf) stmtStartLine = line;
+        buf += ch;
+        i++;
+        continue;
+      }
+      const start = i;
       const eol = content.indexOf("\n", i);
       const end = eol === -1 ? len : eol;
       const args = content.slice(i + 1, end);
@@ -109,12 +127,12 @@ export function splitSqlStatements(content = "") {
       const separator = /^(?:'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[^'\x60\\]|\\[^\\])*?(\\\\)/.exec(args);
       const command = separator ? args.slice(0, separator[0].length - 2) : args;
       i = separator ? i + 1 + separator[0].length : end;
-      if (/^(?:g|gx|gexec|gset|crosstabview)(?=\s|$)/.test(command)) {
+      if (/^(?:g|gx|gexec|gset|gdesc|watch|crosstabview)(?=\s|$)/.test(command)) {
         if (isCopyFromStdin(finishStatement())) skipCopyData();
       } else if (/^copy\s/i.test(command) && isCopyFromStdin(command)) {
         skipCopyData();
-      } else if (buf && !/\s$/.test(buf)) {
-        buf += " ";
+      } else {
+        gap(start, i);
       }
       continue;
     }

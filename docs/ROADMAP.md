@@ -41,7 +41,9 @@ Archtour is **one required check that blocks breaking database and API contract 
 - **Unreleased (on main, after 0.6.0):**
   - Report edits to Helm helper templates and same-size edits to oversized files in two-folder checks.
   - Report added, edited, or removed non-template Helm chart files as not checked in two-folder comparisons.
-  - Report edits to non-template files or files over the size cap already skipped in base as advisory `file-not-checked`, subject to the base policy. Edits to files skipped as Helm templates still block by default.
+  - Any changed file that was not read makes the report say "Needs a human: yes" with the reason; unread contract and database files block (exit 2) on every edit. Chart files that are not templates stay advisory when their chart was not rendered in the base.
+  - Baselines record the Archtour version; an old baseline no longer blocks a pull request that adds nothing.
+  - Many dangerous changes that passed are found and several harmless ones no longer block (Kubernetes read by content, SQL rebuilds and undo scripts, psql files, OpenAPI request limits, Protocol Buffers, Compose defaults, Helm dependencies). Full list: `CHANGELOG.md`.
   - `check --help` and CLI docs now list `--owner-teams` and `--override-permission`, and docs match the CLI.
   - Internal: macOS CI jobs run nightly and on demand only because GitHub macOS runners were unavailable, and the timing tests use CPU time.
 

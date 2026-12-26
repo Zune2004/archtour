@@ -179,9 +179,9 @@ test("deleting an oversized standalone file produces no head skip", async t => {
   assertVerdict(await check(t, { [composeFile]: oversized }, {}, sizeFlags), 0, []);
 });
 
-test("an already oversized file edited to a different size produces one advisory", async t => {
+test("an already oversized file edited to a different size blocks", async t => {
   const report = await check(t, { [composeFile]: oversized }, { [composeFile]: oversized + "# more\n" }, sizeFlags);
-  assertVerdict(report, 0, [advisory(composeFile)]);
+  assertVerdict(report, 2, [blocking(composeFile)]);
 });
 
 test("a chart values file newly over the cap still blocks", async t => {
