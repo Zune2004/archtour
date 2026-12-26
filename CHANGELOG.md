@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SQL `RENAME COLUMN` produces the `sql-no-rename` warning even when `no-db-field-removed` is configured as hard.
 - The default policy now blocks IPv6 public port bindings in Compose, Kubernetes `hostIPC`, SQL `DELETE` without
   `WHERE` inside `WITH`, and protobuf fields that change from singular to repeated.
+- An edit to a chart file that is not a template (`values.yaml`, `Chart.yaml`), in a chart that could not be rendered
+  before either, no longer exits 2. It gives an advisory and `Needs a human: yes`. If you gate on the exit code only,
+  render the chart in CI and check the output.
 
 ### Changed scan coverage
 

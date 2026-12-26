@@ -154,7 +154,7 @@ The built-in `archtour:recommended` pack provides day-one value across Docker Co
 | `parse-error-head` | `parse.error_head` | `soft` | `true` | File that parsed in base failed to parse in head. |
 | `parse-error-new-file` | `parse.error_new_file` | `soft` | `true` | New candidate file failed to parse. |
 | `parse-error-unchanged` | `parse.error_unchanged` | `warn` | `true` | File failed to parse in both base and head. |
-| `file-not-checked` | `file.not_checked` | `advisory` | `true` | Candidate architecture file was not checked. |
+| `file-not-checked` | `file.not_checked` | `advisory` | `off` only | Candidate architecture file was not checked. For the notices about changed files (see 8.7) a higher level has no effect: they stay advisory. |
 | `changed-file-not-checked` | `file.not_checked` | `soft` | `true` | A new or changed architecture file was not checked (Helm template, over the size cap). Lower it in the base-branch policy if you scan rendered charts elsewhere. |
 | `scan-truncated` | *(no diff event; the finding is pushed directly by `check`)* | `hard` | `false` | Candidate file scan was truncated due to the `--max-files` limit. Not adjustable and not overridable; a hard failure. Fix: raise `--max-files`. |
 
@@ -747,7 +747,8 @@ Candidate architecture files that cannot be scanned (e.g. Helm templates or file
   bytes that are not UTF-8 (for example a Latin-1 comment).
 - **Edited chart file that is not a template, in a chart already not rendered in the base, or a changed submodule or
   symbolic link the base already has:** `advisory` `file-not-checked`.
-  Edits to Helm templates still block by default. Set `file-not-checked` to `off` in the base policy to suppress the advisory.
+  Edits to Helm templates still block by default. Set `file-not-checked` to `off` in the base policy to suppress the advisory;
+  raising it to `soft` or `hard` has no effect here. To stop on such an edit, use `Needs a human: yes`, or render the chart in CI and check the output.
 - **Known limit, deleted file that was not readable in the base** (over the size cap or binary): a deleted SQL migration still
   blocks by its name. Any other file gives no finding and no block, only `Needs a human: yes` with the reason.
 - **Unchanged file skipped in both revisions with the same fingerprint:** no finding in comparisons. A state scan reports `advisory` `file-not-checked`.
