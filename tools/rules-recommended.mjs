@@ -465,6 +465,15 @@ export { TERRAFORM_RULES, SQL_RECOMMENDED_RULES };
 export const RECOMMENDED_RULES = [
   ...BASE_RECOMMENDED_RULES,
   ...SQL_RECOMMENDED_RULES,
+  {
+    id: "sql-update-without-where",
+    on: "sql.update_without_where",
+    level: "warn",
+    adjustable: true,
+    owners: [],
+    message: "Updating an existing table without a WHERE clause can overwrite every row.",
+    docs: "https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#3-built-in-pack-archtourrecommended"
+  },
   ...K8S_RULES,
   ...GRAPHQL_PROTO_RULES,
   ...TERRAFORM_RULES,

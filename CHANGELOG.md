@@ -42,13 +42,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Protobuf: a lone `/` in a `.proto` file (for example `/tmp` in a `#` comment) no longer hangs the check until it runs out of memory.
 - SQL: a new CHECK, FOREIGN KEY, UNIQUE constraint or unique index on an existing table gives the new warning
-  `sql-constraint-on-existing-rows`, because old rows can stop the migration.
+  `sql-constraint-on-existing-rows`, because old rows can stop the migration. This includes adding an inline UNIQUE
+  column with a constant non-NULL default, which gives every existing row the same value.
+- SQL: `sql-update-without-where` warns when an UPDATE in a new migration can overwrite every row. Updates to tables
+  created in the same change and backfills that only write columns added in the same change are exempt.
 
 ### Fixed: harmless changes that were blocked
 - SQL: a `LATEST.sql` that shows the present schema beside the migration steps is no longer read as an edited step.
 - SQL: a goose step that only gets a new label (same number, same content) is no longer an edited step.
 - SQL: the SQLite rebuild "rename, create again, copy all rows, drop" is no longer reported as a dropped table.
 - SQL: dropping a table or column that an earlier new step of the same change created is not reported.
+- SQL: a later new migration may add constraints to a table created earlier in the same change, including after a
+  rename or a drop and recreation.
+- SQL: large whitespace runs and deeply nested expressions no longer cause quadratic work during migration replay.
 - CI pipelines and framework configuration files with a `services:` or `swagger:` key are no longer read as Compose or OpenAPI.
 - SQL: `down.sql` next to `up.sql` is a rollback file and is not judged.
 - GraphQL: schemas with undeclared directives or scalars (Apollo Federation `@key`, `@link`, `@auth`, `DateTime`) or a bare

@@ -36,9 +36,9 @@ export function splitSqlStatements(content = "") {
       if (eol === -1) {
         break;
       }
-      i = eol; // \n will be processed on next iteration or increment line here
+      if (buf && !/\s$/.test(buf)) buf += " ";
       line++;
-      i++;
+      i = eol + 1;
       continue;
     }
 
@@ -60,7 +60,7 @@ export function splitSqlStatements(content = "") {
 
     // 2b. MySQL line comment (# ...), but not when it is a PostgreSQL operator inside a statement
     if (ch === "#") {
-      const noStatementYet = buf.trim().length === 0;
+      const noStatementYet = buf.length === 0;
       const prev = i === 0 ? "\n" : content[i - 1];
       const nextCh = content[i + 1];
       const atLineStartOrSpace = i === 0 || /\s/.test(prev);
@@ -72,10 +72,19 @@ export function splitSqlStatements(content = "") {
         if (eol === -1) {
           break;
         }
+        if (buf && !/\s$/.test(buf)) buf += " ";
         line++;
         i = eol + 1;
         continue;
       }
+    }
+
+    if (!buf && ch !== ";") {
+      if (/\s/.test(ch)) {
+        i++;
+        continue;
+      }
+      stmtStartLine = line;
     }
 
     // 3. Dollar quoting ($tag$...$tag$ or $$...$$)
@@ -97,7 +106,6 @@ export function splitSqlStatements(content = "") {
 
     // 4. Single quote ('...')
     if (ch === "'") {
-      if (buf.trim().length === 0) stmtStartLine = line;
       buf += ch;
       i++;
       while (i < len) {
@@ -126,7 +134,6 @@ export function splitSqlStatements(content = "") {
 
     // 5. Double quote ("...")
     if (ch === '"') {
-      if (buf.trim().length === 0) stmtStartLine = line;
       buf += ch;
       i++;
       while (i < len) {
@@ -153,7 +160,6 @@ export function splitSqlStatements(content = "") {
 
     // 6. Backtick (`...`)
     if (ch === "`") {
-      if (buf.trim().length === 0) stmtStartLine = line;
       buf += ch;
       i++;
       while (i < len) {
@@ -190,9 +196,6 @@ export function splitSqlStatements(content = "") {
       continue;
     }
 
-    if (buf.trim().length === 0 && !/\s/.test(ch)) {
-      stmtStartLine = line;
-    }
     buf += ch;
     i++;
   }
@@ -657,6 +660,13 @@ function constraintColumnList(text) {
 // PostgreSQL and SQLite name indexes in the table's schema. A standalone DROP INDEX has
 // no ON table clause, so use the owner from earlier migrations when the replay knows it.
 const indexOwnersByEntities = new WeakMap();
+// Keep creation paths across the replay. Null means a known DROP, and an
+// undefined value means the table may already have existed.
+const tableBirthsByEntities = new WeakMap();
+const columnBirthsByEntities = new WeakMap();
+const DROP_COLUMN = new RegExp(`^DROP\\s+COLUMN\\s+(?:IF\\s+EXISTS\\s+)?(${SQL_IDENT})(?:\\s+(?:CASCADE|RESTRICT))?$`, "i");
+const RENAME_COLUMN = new RegExp(`^RENAME\\s+COLUMN\\s+(${SQL_IDENT})\\s+TO\\s+(${SQL_IDENT})$`, "i");
+const sqlTableKey = parts => JSON.stringify(parts.map(part => part.toLowerCase()));
 const INSERT_TARGET = new RegExp(`^INSERT\\s+INTO\\s+(${SQL_NAME})(?=\\s|\\(|$)`, "i");
 const UPDATE_TARGET = new RegExp(`^UPDATE\\s+(?:ONLY\\s+)?(${SQL_NAME})(?=\\s|$)`, "i");
 const ASSIGNMENT_COLUMN = new RegExp(`^(?:${SQL_IDENT}\\s*\\.\\s*)*(${SQL_IDENT})$`);
@@ -664,21 +674,25 @@ const ASSIGNMENT_COLUMN = new RegExp(`^(?:${SQL_IDENT}\\s*\\.\\s*)*(${SQL_IDENT}
 function constraintEvents(statements, file, entities) {
   const indexOwners = indexOwnersByEntities.get(entities) || new Map();
   indexOwnersByEntities.set(entities, indexOwners);
-  const created = new Set();
+  const tableBirths = tableBirthsByEntities.get(entities) || new Map();
+  tableBirthsByEntities.set(entities, tableBirths);
+  const columnBirths = columnBirthsByEntities.get(entities) || new Map();
+  columnBirthsByEntities.set(entities, columnBirths);
+  const temporaryTables = new Set();
   const droppedConstraints = new Set();
   const droppedIndexes = new Map();
   const nullableColumns = new Map();
   const reported = new Set();
   const events = [];
 
-  const tableKey = parts => JSON.stringify(parts.map(part => part.toLowerCase()));
   const nameKey = (table, name) => JSON.stringify([table, name.toLowerCase()]);
-  const indexKey = (parts, schema) => nameKey(tableKey(parts.length > 1 ? parts.slice(0, -1) : schema), parts.at(-1));
+  const indexKey = (parts, schema) => nameKey(sqlTableKey(parts.length > 1 ? parts.slice(0, -1) : schema), parts.at(-1));
 
-  function report(tableParts, kind, name, line) {
-    const table = tableKey(tableParts);
+  function report(tableParts, kind, name, line, fillsWithSameValue = false) {
+    const table = sqlTableKey(tableParts);
     const key = nameKey(table, name);
-    if (created.has(table) || droppedConstraints.has(key) || reported.has(key)) return;
+    const creationFile = tableBirths.get(table);
+    if (temporaryTables.has(table) || creationFile === file || droppedConstraints.has(key) || reported.has(key)) return;
     reported.add(key);
     const tableName = tableParts.join(".");
     const canDefer = kind === "CHECK" || kind === "FOREIGN KEY";
@@ -687,29 +701,58 @@ function constraintEvents(statements, file, entities) {
       type: "sql.constraint_on_existing_rows",
       entityId: `db.constraint:${key}`,
       kind: "db.constraint",
+      ...(creationFile && { tableCreationFile: creationFile }),
       source: { file, line },
-      message: `Adding ${kind} '${name}' to table '${tableName}' can fail on existing rows. ${remedy}`
+      message: fillsWithSameValue
+        ? `Adding UNIQUE '${name}' to table '${tableName}' gives every existing row the same default value, so the constraint fails if the table has two or more rows.`
+        : `Adding ${kind} '${name}' to table '${tableName}' can fail on existing rows. ${remedy}`
     });
   }
 
   for (const { text, line } of statements) {
     const create = text.match(QUALIFIED_CREATE_TABLE);
     if (create) {
-      const parts = qualifiedIdentifier(create[2]);
-      if (!create[1] || !entities.some(e => e.kind === "db.table" && e.name.toLowerCase() === parts.at(-1).toLowerCase())) {
-        created.add(tableKey(parts));
+      const table = sqlTableKey(qualifiedIdentifier(create[2]));
+      if (/^CREATE\s+TEMP(?:ORARY)?\b/i.test(text)) {
+        temporaryTables.add(table);
+      } else if (tableBirths.get(table) === null) {
+        tableBirths.set(table, file);
+      } else if (!tableBirths.has(table)) {
+        tableBirths.set(table, create[1] ? undefined : file);
       }
+      if (/\bAS\s+(?:\(\s*)?SELECT\b/i.test(maskSqlLiterals(text)) && tableBirths.get(table)) tableBirths.set(table, undefined);
       continue;
     }
 
     const dropTable = text.match(DROP_TABLE);
     if (dropTable) {
       for (const name of splitByComma(dropTable[1], { bracketIdentifiers: true })) {
-        const key = tableKey(qualifiedIdentifier(name));
-        created.delete(key);
+        const key = sqlTableKey(qualifiedIdentifier(name));
+        if (!temporaryTables.delete(key)) tableBirths.set(key, null);
         nullableColumns.delete(key);
+        columnBirths.delete(key);
         for (const [index, owner] of indexOwners) {
           if (owner === key) indexOwners.delete(index);
+        }
+      }
+      continue;
+    }
+
+    const rename = text.match(ALTER_RENAME_TABLE);
+    if (rename) {
+      const parts = qualifiedIdentifier(rename[1]);
+      const from = sqlTableKey(parts);
+      const to = sqlTableKey([...parts.slice(0, -1), cleanSqlIdentifier(rename[2])]);
+      if (from !== to) {
+        if (temporaryTables.delete(from)) {
+          temporaryTables.add(to);
+        } else {
+          tableBirths.set(to, tableBirths.get(from) ?? undefined);
+          tableBirths.set(from, null);
+          const columns = columnBirths.get(from);
+          if (columns) columnBirths.set(to, columns);
+          else columnBirths.delete(to);
+          columnBirths.delete(from);
         }
       }
       continue;
@@ -722,7 +765,7 @@ function constraintEvents(statements, file, entities) {
         if (named) {
           const parts = qualifiedIdentifier(named[2]);
           const key = indexKey(qualifiedIdentifier(named[1]), parts.slice(0, -1));
-          droppedIndexes.set(key, tableKey(parts));
+          droppedIndexes.set(key, sqlTableKey(parts));
           indexOwners.delete(key);
         } else if (PLAIN_NAME.test(item)) {
           const key = indexKey(qualifiedIdentifier(item), []);
@@ -736,7 +779,7 @@ function constraintEvents(statements, file, entities) {
     const index = text.match(CREATE_INDEX);
     if (index) {
       const parts = qualifiedIdentifier(index[3]);
-      const table = tableKey(parts);
+      const table = sqlTableKey(parts);
       const indexParts = qualifiedIdentifier(index[2]);
       const key = indexKey(indexParts, parts.slice(0, -1));
       indexOwners.set(key, table);
@@ -748,12 +791,37 @@ function constraintEvents(statements, file, entities) {
       continue;
     }
 
+    for (const { update, lineOffset } of migrationUpdates(text)) {
+      if (update.whereClause !== null) continue;
+      const table = sqlTableKey(update.tableParts);
+      if (temporaryTables.has(table)) continue;
+      const tableCreationFile = tableBirths.get(table);
+      const addedColumnFiles = updateColumnFiles(update, columnBirths.get(table));
+      const name = update.tableParts.join(".");
+      events.push({
+        type: "sql.update_without_where",
+        entityId: `db.table:${name}`,
+        kind: "db.table",
+        tableCreationFile,
+        addedColumnFiles,
+        source: { file, line: line + lineOffset },
+        message: `All rows of table '${name}' can be overwritten (UPDATE without WHERE)`
+      });
+    }
+
+    // A new table filled from another one holds old rows (SQLite rebuild: create, copy, drop, rename).
+    const filled = text.match(INSERT_TARGET);
+    if (filled && findTopLevelKeyword(maskSqlLiterals(text), "SELECT") >= 0) {
+      const table = sqlTableKey(qualifiedIdentifier(filled[1]));
+      if (tableBirths.get(table)) tableBirths.set(table, undefined);
+    }
+
     // A write before the constraint can invalidate the guaranteed NULL values.
     if (nullableColumns.size) {
       const insert = text.match(INSERT_TARGET);
-      if (insert) nullableColumns.delete(tableKey(qualifiedIdentifier(insert[1])));
+      if (insert) nullableColumns.delete(sqlTableKey(qualifiedIdentifier(insert[1])));
       const target = text.match(UPDATE_TARGET);
-      const nullable = target && nullableColumns.get(tableKey(qualifiedIdentifier(target[1])));
+      const nullable = target && nullableColumns.get(sqlTableKey(qualifiedIdentifier(target[1])));
       if (nullable?.size) {
         const update = parseBackfillUpdate(text);
         if (!update) {
@@ -775,7 +843,7 @@ function constraintEvents(statements, file, entities) {
     const alter = text.match(QUALIFIED_ALTER_TABLE);
     if (!alter) continue;
     const parts = qualifiedIdentifier(alter[1]);
-    const table = tableKey(parts);
+    const table = sqlTableKey(parts);
     const nocheck = /^WITH\s+NOCHECK\s+/i;
     const skipValidation = nocheck.test(alter[2]);
     const actions = splitByComma(alter[2].replace(nocheck, ""), { bracketIdentifiers: true });
@@ -792,13 +860,40 @@ function constraintEvents(statements, file, entities) {
       const defaultIdx = findTopLevelKeyword(masked, "DEFAULT");
       const hasGeneratedValue = /\b(?:serial|bigserial|smallserial|AUTO_INCREMENT|IDENTITY|GENERATED)\b/i.test(masked);
       const needsValue = /\b(?:NOT\s+NULL|PRIMARY\s+KEY)\b/i.test(masked);
-      const hasNullDefault = defaultIdx >= 0 && /^\s*NULL(?=\s|::|$)/i.test(add[3].slice(defaultIdx + 7));
+      const defaultTail = defaultIdx < 0 ? "" : add[3].slice(defaultIdx + 7);
+      const hasNullDefault = /^(?:\s*\()*\s*NULL(?=\s|::|\)|$)/i.test(defaultTail);
       const isNull = !add[1] && !hasGeneratedValue && !needsValue && (defaultIdx === -1 || hasNullDefault);
       if (isNull) nullable.add(column.toLowerCase());
-      return { column, masked, definition: add[3], isNull };
+      const generatedDefault = /\b(?:gen_random_uuid|uuid_generate_v[13457]|nextval|uuid|uuid_short|random|rand)\s*\(/i;
+      const fillsWithSameValue = !add[1] && defaultIdx >= 0 && !hasNullDefault && !hasGeneratedValue &&
+        !generatedDefault.test(masked.slice(defaultIdx + 7));
+      return { column, masked, definition: add[3], isNull, fillsWithSameValue, conditional: Boolean(add[1]) };
     });
 
+    let columns = columnBirths.get(table);
     for (const [i, action] of actions.entries()) {
+      const inline = additions[i];
+      if (inline && !inline.conditional) {
+        if (!columns) {
+          columns = new Map();
+          columnBirths.set(table, columns);
+        }
+        columns.set(inline.column.toLowerCase(), file);
+      }
+      if (columns?.size) {
+        const removed = action.match(DROP_COLUMN);
+        if (removed) columns.delete(cleanSqlIdentifier(removed[1]).toLowerCase());
+        const renamed = action.match(RENAME_COLUMN);
+        if (renamed) {
+          const oldColumn = cleanSqlIdentifier(renamed[1]).toLowerCase();
+          const newColumn = cleanSqlIdentifier(renamed[2]).toLowerCase();
+          const origin = columns.get(oldColumn);
+          columns.delete(oldColumn);
+          if (origin) columns.set(newColumn, origin);
+          else columns.delete(newColumn);
+        }
+      }
+
       const drop = action.match(DROP_CONSTRAINT);
       if (drop) {
         droppedConstraints.add(nameKey(table, cleanSqlIdentifier(drop[1])));
@@ -806,12 +901,17 @@ function constraintEvents(statements, file, entities) {
       }
       if (skipValidation) continue;
 
-      const inline = additions[i];
       if (inline) {
+        const inlineName = offset => {
+          const named = inline.definition.slice(0, offset).match(new RegExp(`\\bCONSTRAINT\\s+(${SQL_IDENT})\\s*$`, "i"));
+          return named ? cleanSqlIdentifier(named[1]) : inline.column;
+        };
+        const unique = inline.fillsWithSameValue ? findTopLevelKeyword(inline.masked, "UNIQUE") : -1;
+        if (unique >= 0) report(parts, "UNIQUE", inlineName(unique), line, true);
         const ref = findTopLevelKeyword(inline.masked, "REFERENCES");
-        if (ref < 0 || inline.isNull || /\bNOT\s+VALID\s*$/i.test(inline.masked)) continue;
-        const named = inline.definition.slice(0, ref).match(new RegExp(`\\bCONSTRAINT\\s+(${SQL_IDENT})\\s*$`, "i"));
-        report(parts, "FOREIGN KEY", named ? cleanSqlIdentifier(named[1]) : inline.column, line);
+        if (ref >= 0 && !inline.isNull && !/\bNOT\s+VALID\s*$/i.test(inline.masked)) {
+          report(parts, "FOREIGN KEY", inlineName(ref), line);
+        }
         continue;
       }
 
@@ -893,25 +993,36 @@ function cleanSqlIdentifier(raw) {
 }
 
 function stripOuterParens(text) {
-  let t = String(text || "").trim();
-  while (t.startsWith("(") && t.endsWith(")")) {
-    const masked = maskSqlLiterals(t);
-    let depth = 0;
-    let closesAt = -1;
-    for (let i = 0; i < masked.length; i++) {
-      if (masked[i] === "(") depth++;
-      else if (masked[i] === ")") {
-        depth--;
-        if (depth === 0) {
-          closesAt = i;
-          break;
-        }
-      }
-    }
-    if (closesAt !== t.length - 1) break;
-    t = t.slice(1, -1).trim();
+  const value = String(text || "").trim();
+  if (!value.startsWith("(") || !value.endsWith(")")) return value;
+
+  const masked = maskSqlLiterals(value);
+  let wrapperCount = 0;
+  for (const ch of value) {
+    if (ch === "(") wrapperCount++;
+    else if (!/\s/.test(ch)) break;
   }
-  return t;
+
+  // Record the closing offset for each leading opening parenthesis in one scan.
+  const closesAt = [];
+  let depth = 0;
+  for (let i = 0; i < masked.length; i++) {
+    if (masked[i] === "(") depth++;
+    if (masked[i] === ")") {
+      depth--;
+      if (depth < 0) break;
+      if (depth < wrapperCount && closesAt[depth] === undefined) closesAt[depth] = i;
+      if (depth === 0) break;
+    }
+  }
+
+  let left = 0;
+  let right = value.length - 1;
+  for (let wrapper = 0; wrapper < wrapperCount && left < right && closesAt[wrapper] === right; wrapper++) {
+    do { left++; } while (/\s/.test(value[left] || ""));
+    do { right--; } while (/\s/.test(value[right] || ""));
+  }
+  return value.slice(left, right + 1);
 }
 
 // A backfill UPDATE without FROM reaches every NULL only when it has no WHERE, or when its WHERE is exactly
@@ -957,18 +1068,21 @@ function isLiteralNullValue(rhs) {
   return /^NULL(?:\s*::[\s\S]+)?$/i.test(value);
 }
 
-function parseBackfillUpdate(text) {
+function parseBackfillUpdate(text, allowJoinedTarget = false) {
+  if (!/^\s*UPDATE\b/i.test(text)) return null;
   const masked = maskSqlLiterals(text);
-  if (!/^\s*UPDATE\b/i.test(masked)) return null;
   const updateIdx = masked.search(/\bUPDATE\b/i);
   const setIdx = findTopLevelKeyword(masked, "SET", updateIdx + 6);
   if (setIdx === -1) return null;
 
   const prefix = text.slice(updateIdx + 6, setIdx).trim();
   const prefixMatch = prefix.match(new RegExp(`^(?:ONLY\\s+)?(${SQL_IDENT}(?:\\s*\\.\\s*${SQL_IDENT})*)(?:\\s+(?:AS\\s+)?(${SQL_IDENT}))?$`, "i"));
-  if (!prefixMatch) return null;
-  const tableRaw = cleanIdentifier(prefixMatch[1]);
-  const alias = prefixMatch[2] ? cleanSqlIdentifier(prefixMatch[2]) : "";
+  const joinTarget = !prefixMatch && allowJoinedTarget &&
+    prefix.match(new RegExp(`^(${SQL_NAME})(?=\\s|,)`, "i"));
+  if (!prefixMatch && !joinTarget) return null;
+  const tableParts = qualifiedIdentifier((prefixMatch || joinTarget)[1]);
+  const tableRaw = tableParts.at(-1);
+  const alias = prefixMatch?.[2] ? cleanSqlIdentifier(prefixMatch[2]) : "";
 
   const afterSet = setIdx + 3;
   const fromIdx = findTopLevelKeyword(masked, "FROM", afterSet);
@@ -984,7 +1098,71 @@ function parseBackfillUpdate(text) {
     const whereEnd = returningIdx !== -1 && returningIdx > whereIdx ? returningIdx : text.length;
     whereClause = text.slice(whereIdx + 5, whereEnd);
   }
-  return { table: tableRaw, alias, setList, whereClause, joined: fromIdx !== -1 };
+  return { table: tableRaw, tableParts, alias, setList, whereClause, joined: fromIdx !== -1, joinedTarget: Boolean(joinTarget) };
+}
+
+function* migrationUpdates(text) {
+  if (/^UPDATE\b/i.test(text)) {
+    const update = parseBackfillUpdate(text, true);
+    if (update) yield { update, lineOffset: 0 };
+    return;
+  }
+  if (!/^WITH\b/i.test(text)) return;
+
+  // A writable CTE starts at the beginning of its parenthesized body. The main
+  // UPDATE starts after the last CTE. Each gets its own WHERE scope.
+  const masked = maskSqlLiterals(text);
+  const nextUpdate = /\s*\bUPDATE\b/iy;
+  let depth = 0;
+  let bodyStart = -1;
+  for (let i = 0; i < masked.length; i++) {
+    if (masked[i] === "(") {
+      depth++;
+      if (depth === 1) {
+        nextUpdate.lastIndex = i + 1;
+        bodyStart = nextUpdate.test(masked) ? nextUpdate.lastIndex - 6 : -1;
+      }
+      continue;
+    }
+    if (masked[i] !== ")") continue;
+    depth--;
+    if (depth !== 0) continue;
+
+    if (bodyStart >= 0) {
+      const update = parseBackfillUpdate(text.slice(bodyStart, i), true);
+      if (update) yield { update, lineOffset: text.slice(0, bodyStart).split("\n").length - 1 };
+    }
+    nextUpdate.lastIndex = i + 1;
+    if (nextUpdate.test(masked)) {
+      const start = nextUpdate.lastIndex - 6;
+      const update = parseBackfillUpdate(text.slice(start), true);
+      if (update) yield { update, lineOffset: text.slice(0, start).split("\n").length - 1 };
+      return;
+    }
+  }
+}
+
+function updateColumnFiles(update, columns) {
+  if (!columns?.size || update.joinedTarget) return null;
+  const origins = new Set();
+  for (const assignment of splitByComma(update.setList, { bracketIdentifiers: true })) {
+    const equals = maskSqlLiterals(assignment).indexOf("=");
+    if (equals < 0) return null;
+    const lhs = assignment.slice(0, equals).trim();
+    const targets = lhs.startsWith("(") && lhs.endsWith(")")
+      ? splitByComma(lhs.slice(1, -1), { bracketIdentifiers: true })
+      : [lhs];
+    for (const target of targets) {
+      if (!PLAIN_NAME.test(target)) return null;
+      const parts = qualifiedIdentifier(target).map(part => part.toLowerCase());
+      const qualifier = parts.slice(0, -1).join(".");
+      if (qualifier && ![update.tableParts.join("."), update.table, update.alias].some(name => name.toLowerCase() === qualifier)) return null;
+      const origin = columns.get(parts.at(-1));
+      if (!origin) return null;
+      origins.add(origin);
+    }
+  }
+  return origins.size ? [...origins] : null;
 }
 
 const COPY_TARGET = new RegExp(`^INSERT\\s+INTO\\s+(${SQL_NAME})(?=\\s|\\()`, "i");
@@ -2138,6 +2316,7 @@ export function diffSqlFacts(base = {}, head = {}, events = [], isTruncated = fa
       }
     }
   }
+  const newMigrationPaths = new Set(newInHead.filter(h => !renamePairings.has(h.path)).map(h => h.path));
   const holdsNoDataYet = (ev, path) => {
     if (ev.type !== "sql.drop_table" && ev.type !== "sql.drop_column") return false;
     const born = bornHere.get(ev.entityId.replace(/^db\.(?:table|column):/, "").split(".")[0].toLowerCase());
@@ -2148,15 +2327,18 @@ export function diffSqlFacts(base = {}, head = {}, events = [], isTruncated = fa
     if (baseSrc && normalizeMigrationContent(baseSrc.content) === normalizeMigrationContent(headSrc.content)) continue;
     const fname = path.split("/").pop();
     const isRepeatable = /^r__.*\.sql$/i.test(fname);
-    if (isRepeatable) {
-      for (const ev of headSrc.events || []) {
-        events.push(ev);
+    const already = new Set((isRepeatable ? [] : baseSrc?.events || []).map(ev => `${ev.type}\u0000${ev.entityId}`));
+    for (const ev of headSrc.events || []) {
+      if (already.has(`${ev.type}\u0000${ev.entityId}`)) continue;
+      const { tableCreationFile, addedColumnFiles, ...event } = ev;
+      const newTable = !isTruncated && newMigrationPaths.has(tableCreationFile);
+      if (ev.type === "sql.update_without_where") {
+        const backfill = addedColumnFiles?.every(file => newMigrationPaths.has(file));
+        if (!newMigrationPaths.has(path) || newTable || backfill) continue;
       }
-    } else {
-      const already = new Set((baseSrc?.events || []).map(ev => `${ev.type}\u0000${ev.entityId}`));
-      for (const ev of headSrc.events || []) {
-        if (!already.has(`${ev.type}\u0000${ev.entityId}`) && !(!baseSrc && holdsNoDataYet(ev, path))) events.push(ev);
-      }
+      if (!baseSrc && ev.type === "sql.constraint_on_existing_rows" && newTable) continue;
+      if (!baseSrc && !isRepeatable && holdsNoDataYet(ev, path)) continue;
+      events.push(event);
     }
   }
 

@@ -40,7 +40,15 @@ So of 44 harmful commits in the sample the check blocked 36, warned about 4 and 
 - False blocks: a `LATEST.sql` snapshot read as an edited step (3), a goose step that only got a new label (3), a SQLite table rebuild that renames first (1), a table created and dropped by two new steps of the same change (1).
 - Missed: a CHECK, a foreign key and a unique index that existing rows can violate (3), and a tighter `maxLength` on a request field in OpenAPI (1).
 
-After the fixes the same 110 commits give no false SQL block, and the three constraint cases give the new warning `sql-constraint-on-existing-rows`. No correct block was lost; one commit that was blocked for a wrong reason now passes with a warning. The tighter `maxLength` now gives the warning `api-request-limit-tightened`, and that rule fires on no other commit of the 110. These repositories now count as tuned, so only the first-run table says something about other repositories.
+The fixes were then written against these same 110 commits, so what follows is a tuned result and not a precision figure. The 110 commits now give no false SQL block, and the three constraint cases give the new warning `sql-constraint-on-existing-rows`. No correct block was lost; one commit that was blocked for a wrong reason now passes with a warning. The tighter `maxLength` now gives the warning `api-request-limit-tightened`, and that rule fires on no other commit of the 110. A later round removed one false warning (Linkwarden: a unique index on a table created earlier in the same change) and added `sql-update-without-where`, which fires on one commit (memos). These repositories count as tuned, so only the first-run table says something about other repositories.
+
+A second, independent draw of 76 changes from five other repositories (ory/kratos, zitadel/zitadel, coder/coder, temporalio/temporal, grafana/loki) held only one harmful change, which passed without a word. It confirms that one class of false block is gone, and it is far too small to confirm the shares above.
+
+Known blind spots in SQL, silent today:
+
+- `ADD PRIMARY KEY` on an existing column, `EXCLUDE` constraints, `VALIDATE CONSTRAINT`, and a CHECK that is dropped and added again with a tighter condition.
+
+Known false blocks in SQL: SQLite table rebuilds that change a column while copying, use `INSERT OR IGNORE`, or go through a temporary backup table.
 
 ## What this does not show
 

@@ -112,7 +112,8 @@ The built-in `archtour:recommended` pack provides day-one value across Docker Co
 | `sql-no-drop-column` | `sql.drop_column` | `soft` | `true` | Dropping a database column is destructive and breaks running queries. |
 | `sql-type-narrowed` | `sql.type_narrowed` | `warn` | `true` | Narrowing a column type risks data truncation or migration failures. |
 | `sql-not-null-without-default` | `sql.not_null_without_default` | `warn` | `true` | Adding or setting a NOT NULL column without a DEFAULT will fail on non-empty tables. |
-| `sql-constraint-on-existing-rows` | `sql.constraint_on_existing_rows` | `warn` | `true` | Existing rows may violate a new constraint. |
+| `sql-constraint-on-existing-rows` | `sql.constraint_on_existing_rows` | `warn` | `true` | Existing rows may violate a new constraint. An inline UNIQUE column with a constant non-NULL default gives old rows duplicate values. |
+| `sql-update-without-where` | `sql.update_without_where` | `warn` | `true` | An UPDATE without a statement-level WHERE can overwrite every row of an existing table. Tables created in the change and backfills that only write columns added in the change are exempt. |
 | `sql-index-without-concurrently` | `sql.index_without_concurrently` | `warn` | `true` | Creating an index on an existing table without CONCURRENTLY locks the table against writes. |
 | `sql-no-rename` | `sql.rename` | `warn` | `true` | Renaming a database table or column breaks running queries during zero-downtime deploys. |
 | `sql-migrations-moved` | `sql.migrations_moved` | `soft` | `true` | Applied migration files were moved with identical content (folder move). |
