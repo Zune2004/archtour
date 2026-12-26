@@ -748,6 +748,8 @@ Candidate architecture files that cannot be scanned (e.g. Helm templates or file
 - **Edited chart file that is not a template, in a chart already not rendered in the base, or a changed submodule or
   symbolic link the base already has:** `advisory` `file-not-checked`.
   Edits to Helm templates still block by default. Set `file-not-checked` to `off` in the base policy to suppress the advisory.
+- **Known limit, deleted file that was not readable in the base** (over the size cap, UTF-16, binary): no finding and no block;
+  only `Needs a human: yes` with the reason.
 - **Unchanged file skipped in both revisions with the same fingerprint:** no finding in comparisons. A state scan reports `advisory` `file-not-checked`.
 - **Changed file in a folder skipped by default** (dot-folders, `build/`, `out/`, `dist/`, `target/`, `vendor/`, `test(s)/`,
   `e2e/`, `examples/`, `sample(s)/`): `advisory` `file-not-checked` naming the folder. Pass `--include-tests` (Action input
