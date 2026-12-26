@@ -216,12 +216,15 @@ export function isCandidateSource(filePath, opts = {}) {
   return isCandidateFile(filename, norm, norm);
 }
 
-// Other bytes that are not UTF-8 (a Latin-1 comment) are read with replacement characters, so the rules still run.
+/** Text of a file: UTF-16 with a byte-order mark, otherwise UTF-8. Bytes that are neither (a Latin-1 comment) become
+ *  replacement characters, so the rules still run. */
+export function decodeText(bytes) {
+  const utf16 = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le" : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : null;
+  return utf16 ? new TextDecoder(utf16).decode(bytes) : bytes.toString("utf8").replace(/^\uFEFF/, "");
+}
+
 export function unreadableContentReason(bytes) {
-  if ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff)) {
-    return "UTF-16 file: save it as UTF-8 to have it checked";
-  }
-  if (bytes.includes(0)) return "Binary file: use a UTF-8 text file to have it checked";
+  if (bytes.includes(0) && decodeText(bytes).includes("\0")) return "Binary file: use a UTF-8 text file to have it checked";
   return null;
 }
 
@@ -393,7 +396,7 @@ export function scanRepo(dir = ".", opts = {}) {
         if (/^(?:docker-compose.*|compose.*)\.ya?ml$/i.test(filename)) {
           let content;
           try {
-            content = fs.readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "");
+            content = decodeText(fs.readFileSync(fullPath));
           } catch (err) {
             skipped.push({ path: relPath, reason: err.message, error: err.message });
             parseErrors.push({ path: relPath, error: err.message });
@@ -422,7 +425,7 @@ export function scanRepo(dir = ".", opts = {}) {
         if (/\.ya?ml$/i.test(filename)) {
           let content;
           try {
-            content = fs.readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "");
+            content = decodeText(fs.readFileSync(fullPath));
           } catch (err) {
             skipped.push({ path: relPath, reason: err.message, error: err.message });
             parseErrors.push({ path: relPath, error: err.message });
@@ -483,7 +486,7 @@ export function scanRepo(dir = ".", opts = {}) {
         if (/\.prisma$/i.test(filename)) {
           let content;
           try {
-            content = fs.readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "");
+            content = decodeText(fs.readFileSync(fullPath));
           } catch (err) {
             skipped.push({ path: relPath, reason: err.message, error: err.message });
             parseErrors.push({ path: relPath, error: err.message });
@@ -512,7 +515,7 @@ export function scanRepo(dir = ".", opts = {}) {
         if (/\.json$/i.test(filename)) {
           let content;
           try {
-            content = fs.readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "");
+            content = decodeText(fs.readFileSync(fullPath));
           } catch {
             continue;
           }
@@ -721,7 +724,7 @@ export function discoverFiles(dir = ".", opts = {}) {
     const filename = path.basename(rootDir);
     let content = "";
     try {
-      content = fs.readFileSync(rootDir, "utf8").replace(/^\uFEFF/, "");
+      content = decodeText(fs.readFileSync(rootDir));
     } catch (err) {
       return {
         files: [],
@@ -945,7 +948,7 @@ export function discoverFiles(dir = ".", opts = {}) {
             skipped.push({ path: relPath, reason });
             continue;
           }
-          content = bytes.toString("utf8").replace(/^\uFEFF/, "");
+          content = decodeText(bytes);
         } catch (err) {
           files.push(skippedSource(relPath, fullPath, err.message));
           skipped.push({ path: relPath, reason: err.message, error: err.message });

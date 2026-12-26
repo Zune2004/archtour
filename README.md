@@ -237,10 +237,14 @@ Known gaps (the check does not see these changes):
   is reported as a dropped table. (Liquibase formatted SQL under `db/changelog/` is.)
 - **Migrations in a folder Archtour does not know** (for example Sqitch's `deploy/`): add it with `--migration-dir`
   (Action input `migration-dirs`), or they are not checked.
+- **Skipped folders** (a changed file in one gets a notice, no check): dot-folders, `node_modules`, `bower_components`, `vendor`,
+  `Pods`, `dist`, `build`, `out`, `target`, `coverage`, `venv`, `__pycache__`; and, unless `--include-tests`, `test(s)`, `__tests__`,
+  `e2e`, `fixtures`, `__fixtures__`, `testdata`, `example(s)`, `sample(s)`.
+- **Untracked files** are not seen without `--include-untracked`, and **a bumped submodule** passes with "contents are not checked".
 
 ## Files it cannot read
 
-A new or edited unreadable file with no base skip or successful base parse gets a soft `changed-file-not-checked` finding. Edits to Helm templates still block. A changed file that is oversized, UTF-16 or binary in both revisions blocks in the same way. A changed candidate in a folder skipped by default gets an advisory `file-not-checked`. In Git mode with `--render-helm off`, an edit to a chart's `values.yaml` can block with `changed-file-not-checked`. If the file parsed in base, a new skip also triggers soft `parse-error-head`. When either revision records a changed file as unread, the report says `Needs a human: yes` even if the corresponding rule is off. If you render Helm charts and scan the output in another step, lower `changed-file-not-checked` to `advisory` in the base branch's `.archtour/rules.yml` (see [GUARDRAILS 8.7](https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#file-not-checked)).
+A new or edited unreadable file with no base skip or successful base parse gets a soft `changed-file-not-checked` finding. Edits to Helm templates still block. A changed file that is oversized or binary in both revisions blocks in the same way. A changed candidate in a folder skipped by default gets an advisory `file-not-checked`. In Git mode with `--render-helm off`, an edit to a chart's `values.yaml` can block with `changed-file-not-checked`. If the file parsed in base, a new skip also triggers soft `parse-error-head`. When either revision records a changed file as unread, the report says `Needs a human: yes` even if the corresponding rule is off. If you render Helm charts and scan the output in another step, lower `changed-file-not-checked` to `advisory` in the base branch's `.archtour/rules.yml` (see [GUARDRAILS 8.7](https://github.com/Zune2004/archtour/blob/main/docs/GUARDRAILS.md#file-not-checked)).
 
 ## How it compares
 

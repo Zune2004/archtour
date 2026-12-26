@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { extractFacts } from "./facts.mjs";
-import { isCandidateFile, isCandidateSource, shouldSkipDir, DEFAULT_TEST_DIR_NAMES, contentHash, unreadableContentReason, skippedSource, classifyDiscoveredSource } from "./scan.mjs";
+import { isCandidateFile, isCandidateSource, shouldSkipDir, DEFAULT_TEST_DIR_NAMES, contentHash, decodeText, unreadableContentReason, skippedSource, classifyDiscoveredSource } from "./scan.mjs";
 import { isSqlMigrationCandidate, splitSqlStatements } from "./facts-sql.mjs";
 import { isGraphQLFile } from "./facts-graphql.mjs";
 import YAML from "yaml";
@@ -539,7 +539,7 @@ export async function batchCatFile(repoDir, queries) {
         encoding: "buffer",
         maxBuffer: 100 * 1024 * 1024
       });
-      const content = stdout.toString("utf8").replace(/^\uFEFF/, "");
+      const content = decodeText(stdout);
       const sha = computeBlobSha(stdout);
       results.set(q, { sha, size: stdout.length, buffer: stdout, content });
     } catch (err) {
@@ -597,7 +597,7 @@ export function parseCatFileBatchOutput(queries, fullBuf) {
         sha,
         size,
         buffer: contentBuf,
-        content: contentBuf.toString("utf8").replace(/^\uFEFF/, "")
+        content: decodeText(contentBuf)
       });
       offset = end + 1; // skip trailing \n
     }
@@ -1188,7 +1188,7 @@ export async function getChangedFacts(repoDir, changedFromRef, opts = {}, cache 
   function sourceFromBytes(shown, fullPath, bytes) {
     const reason = unreadableContentReason(bytes);
     if (reason) return skippedSource(shown, fullPath, reason, bytes);
-    const content = bytes.toString("utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+    const content = decodeText(bytes).replace(/\r\n/g, "\n");
     const sha = computeBlobSha(bytes);
     return { path: shown, fullPath, content, sha, byteLength: bytes.length, fingerprint: contentHash(bytes) };
   }

@@ -742,18 +742,23 @@ Candidate architecture files that cannot be scanned (e.g. Helm templates or file
     - id: changed-file-not-checked
       level: advisory
   ```
-- **Edited file that is over the size cap, UTF-16 or binary in both revisions:** blocking `soft` `changed-file-not-checked`,
-  as above: a removed route or column in it would pass unseen. Other text that is not UTF-8 (for example a Latin-1
-  comment) is read and checked.
+- **Edited file that is over the size cap or binary in both revisions:** blocking `soft` `changed-file-not-checked`,
+  as above: a removed route or column in it would pass unseen. UTF-16 with a byte-order mark is read, and so is text with
+  bytes that are not UTF-8 (for example a Latin-1 comment).
 - **Edited chart file that is not a template, in a chart already not rendered in the base, or a changed submodule or
   symbolic link the base already has:** `advisory` `file-not-checked`.
   Edits to Helm templates still block by default. Set `file-not-checked` to `off` in the base policy to suppress the advisory.
-- **Known limit, deleted file that was not readable in the base** (over the size cap, UTF-16, binary): no finding and no block;
-  only `Needs a human: yes` with the reason.
+- **Known limit, deleted file that was not readable in the base** (over the size cap or binary): a deleted SQL migration still
+  blocks by its name. Any other file gives no finding and no block, only `Needs a human: yes` with the reason.
 - **Unchanged file skipped in both revisions with the same fingerprint:** no finding in comparisons. A state scan reports `advisory` `file-not-checked`.
-- **Changed file in a folder skipped by default** (dot-folders, `build/`, `out/`, `dist/`, `target/`, `vendor/`, `test(s)/`,
-  `e2e/`, `examples/`, `sample(s)/`): `advisory` `file-not-checked` naming the folder. Pass `--include-tests` (Action input
-  `include-tests: true`) or point `paths` at it to check it.
+- **Changed file in a folder skipped by default:** `advisory` `file-not-checked` naming the folder.
+  - Test and example folders: `test/`, `tests/`, `__tests__/`, `e2e/`, `fixtures/`, `__fixtures__/`, `testdata/`, `example/`,
+    `examples/`, `sample/`, `samples/`. Pass `--include-tests` (Action input `include-tests: true`) or point `paths` at the
+    folder to check it.
+  - Generated and installed folders: every dot-folder, `node_modules/`, `bower_components/`, `vendor/`, `Pods/`, `dist/`, `build/`,
+    `out/`, `target/`, `coverage/`, `venv/`, `__pycache__/`. Point `paths` at the folder to check it.
+- **Untracked file with `--changed-from`:** not seen at all, and not reported, without `--include-untracked`.
+- **Bumped submodule:** passes with an `advisory` `file-not-checked`, `Git submodule: contents are not checked`.
 - **Existing file that parsed in base and is now skipped or unparsable in head:** a skipped file gives the `advisory` `file-not-checked` finding; an unparsable one gives the `soft` `parse-error-head` finding (see 8.8). Removals from that file are not reported as removed.
 - **Base version skipped for size or unparsable, head version parsed:** blocking `soft` `file-not-checked` stating that the base version was not checked, so removals cannot be detected. Without it, a 6 MB base spec cut down to a handful of routes passed with no finding at all.
 
@@ -849,8 +854,8 @@ Archtour Guardrails integrates directly into GitHub Actions via `uses: Zune2004/
 The PR needs a human when a file it changes is a database source (a SQL or ClickHouse migration, including
 `--migration-dir` folders, or a Prisma schema), an API contract (OpenAPI, GraphQL or Protocol Buffers), a CI workflow
 (`.github/workflows/`, `.github/actions/`) or anything under `.archtour/`, or when it has a blocking (hard or soft)
-finding, also an overridden one. It also needs a human when a changed file was not read (over the size cap, UTF-16,
-binary, a parse error, a symbolic link, a submodule, a folder skipped by default, a chart that was not rendered, or a
+finding, also an overridden one. It also needs a human when a changed file was not read (over the size cap, binary,
+a parse error, a symbolic link, a submodule, a folder skipped by default, a chart that was not rendered, or a
 migration written in code); the reason starts with `not read:`. Only the files the PR changes count, not the rest of the repository; in `--state`
 mode only blocking findings count. Files outside the checked folder (the Action's `paths`) are not seen, so do not
 auto-merge on `needs-human` alone in those repositories. In the Action, a check that did not finish (exit 3 or a crash) sets

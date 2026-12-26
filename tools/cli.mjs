@@ -13,7 +13,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { scanRepo, discoverFiles } from "./scan.mjs";
+import { decodeText, scanRepo, discoverFiles } from "./scan.mjs";
 import { extractFacts } from "./facts.mjs";
 import { diffFacts } from "./facts-diff.mjs";
 import { isInsideGitRepo, getChangedFacts, getBaseStateFacts, resolveBasePolicy } from "./changed.mjs";
@@ -612,7 +612,7 @@ async function handleFactsCommand(targetArg = ".", opts = {}) {
   if (stat.isFile()) {
     let content = "";
     try {
-      content = fs.readFileSync(target, "utf8").replace(/^\uFEFF/, "");
+      content = decodeText(fs.readFileSync(target));
     } catch (err) {
       die(`failed to read file: ${err.message}`);
     }

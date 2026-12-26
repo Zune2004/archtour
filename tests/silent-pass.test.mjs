@@ -101,7 +101,7 @@ test("T-109b: a drop in a dbmate migration down section is still ignored", () =>
 });
 
 // (c) UTF-16 (SSMS / PowerShell 5.1) is not silently read as garbage.
-test("T-109c: a UTF-16 migration is reported as not checked, not passed", () => {
+test("T-109c: a UTF-16 migration is read and its dropped column blocks", () => {
   const init = "CREATE TABLE users (\n  id SERIAL PRIMARY KEY,\n  name text\n);\n";
   const text = "ALTER TABLE users DROP COLUMN name;\n";
   const utf16 = Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(text, "utf16le")]);
@@ -117,10 +117,10 @@ test("T-109c: a UTF-16 migration is reported as not checked, not passed", () => 
     assert.ok(r.stdout, `check produced no stdout: ${r.stderr}`);
     const parsed = JSON.parse(r.stdout);
     assert.ok(
-      hasRule(parsed, "changed-file-not-checked"),
-      `Expected changed-file-not-checked for a UTF-16 file, got ${JSON.stringify(parsed.findings)}`
+      hasRule(parsed, "sql-no-drop-column"),
+      `Expected sql-no-drop-column for a UTF-16 file, got ${JSON.stringify(parsed.findings)}`
     );
-    assert.equal(r.status, 2, `A file that could not be read must block, got exit ${r.status}: ${r.stderr}`);
+    assert.equal(r.status, 2, `A dropped column must block, got exit ${r.status}: ${r.stderr}`);
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
     fs.rmSync(tmpHead, { recursive: true, force: true });

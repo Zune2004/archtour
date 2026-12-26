@@ -2341,6 +2341,21 @@ export function diffSqlFacts(base = {}, head = {}, events = [], isTruncated = fa
     }
   }
 
+  // The same for one that could not be read (size, binary): its name is enough.
+  const inHead = new Set([...headMap.keys(), ...(head.skipped || []).map(s => s.path), ...[...gitRenames].map(([, from]) => from)]);
+  for (const { path, reason, folderSkip, coverageOnly, noticeOnly } of base.skipped || []) {
+    if (folderSkip || coverageOnly || noticeOnly || inHead.has(path) || !isSqlMigrationCandidate(path) || isSchemaSnapshot(path)) continue;
+    events.push({
+      type: "sql.migration_edited",
+      entityId: `sql.migration:${path}`,
+      kind: "sql.migration",
+      before: reason,
+      after: null,
+      source: { file: path, line: 1 },
+      message: `Migration file '${path}' was deleted after being applied (history rewrite)`
+    });
+  }
+
   // 3. Emits sql.migration_edited for in-place edited migrations (normalizing CRLF to LF)
   // Editing an R__*.sql file is not sql-no-migration-edited (Flyway re-runs them by design)
   for (const [path, headSrc] of headMap.entries()) {

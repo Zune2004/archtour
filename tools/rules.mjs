@@ -1073,7 +1073,7 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
   // A Helm template is a skipped file with the generic template reason that sits under a templates/ folder. A values.yaml
   // that merely contains {{ }} gets the same reason but is a plain chart file: it is advisory when already skipped in base.
   // So is a submodule or link: Archtour never reads what it points to.
-  // Every other unread file (size, UTF-16, binary) blocks again on each edit: a removed route or column would pass unseen.
+  // Every other unread file (size, binary) blocks again on each edit: a removed route or column would pass unseen.
   const isHelmTemplateSkip = (s, n) => s.reason?.startsWith("Helm template:") && /(^|\/)templates\//.test(n);
   // Skipped in base with the same fingerprint = unchanged, still not checked: nothing new to tell this PR
   const baseSkippedPaths = new Set();
@@ -1081,7 +1081,7 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
   for (const s of Array.isArray(baseFacts?.skipped) ? baseFacts.skipped : []) {
     if (!s) continue;
     const n = normPath(s.path || s.file);
-    if (/^(?:Helm |Git submodule:|symbolic link:)/.test(s.reason) && !isHelmTemplateSkip(s, n)) baseSkippedPaths.add(n);
+    if ((/^(?:Helm |Git submodule:|symbolic link:)/.test(s.reason) || /(?:^|\/)(?:values[^/]*|Chart)\.ya?ml$/i.test(n)) && !isHelmTemplateSkip(s, n)) baseSkippedPaths.add(n);
     if (s.fingerprint) baseSkippedFingerprints.set(n, s.fingerprint);
   }
   for (const s of Array.isArray(headFacts?.skipped) ? headFacts.skipped : []) {
@@ -1106,7 +1106,7 @@ export function evaluateRules(rules = [], diffResult = {}, baseFacts = {}, headF
       // 1. Which rule reports the skip:
       //    - a changed file in a folder skipped by default: advisory file-not-checked (a notice, never blocking);
       //    - a chart file that is not a template, a submodule or a link, already skipped in base: file-not-checked;
-      //    - an edited Helm template, or a file over the size cap, UTF-16 or binary in both revisions: changed-file-not-checked;
+      //    - an edited Helm template, or a file over the size cap or binary in both revisions: changed-file-not-checked;
       //    - a new or edited unreadable file with no base skip or successful base parse: changed-file-not-checked;
       //    - a file that parsed in base (also gets parse-error-head below), or a state scan with no base: file-not-checked.
       const hasBase = Array.isArray(baseFacts?.sources);

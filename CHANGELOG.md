@@ -20,11 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed scan coverage
 
+- UTF-16 files with a byte-order mark are read and checked instead of being reported as unread.
 - Report edits to Helm helper templates and same-size edits to oversized files in both comparison modes.
 - Report added, edited, or removed non-template Helm chart files as not checked in two-folder comparisons.
 - A changed file that was skipped or could not be parsed in either revision now needs a human, even when the
   coverage rule is off. The PR report names the reason for each reported skip.
-- An edit to a file that is over the size cap, UTF-16 or binary in both revisions still blocks with
+- An edit to a file that is over the size cap or binary in both revisions still blocks with
   `changed-file-not-checked` (exit 2), now also when the edit keeps the byte size. Only edits to chart files that are
   not templates, in a Helm chart already not rendered in the base, are lowered to advisory `file-not-checked`. A moved
   submodule or symbolic link that the base already has gets the same notice.

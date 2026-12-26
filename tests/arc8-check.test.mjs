@@ -131,20 +131,44 @@ for (const mode of ["git", "folder"]) {
     assert.ok(markdown.stdout.includes(sizeReason), markdown.stdout);
   });
 
-  test(mode + " coverage: UTF-16, binary, parse error and non-candidates", t => {
+  test(mode + " coverage: binary, parse error and non-candidates", t => {
     const f = fixture(t, mode, { "openapi.json": jsonAPI }, {
-      "utf16.proto": Buffer.concat([Buffer.from([255, 254]), Buffer.from("syntax = 'proto3';", "utf16le")]),
       "binary.yaml": Buffer.from([1, 0, 3]),
       "openapi.json": '{"openapi":"3.0.0","paths":',
       "source.js": Buffer.from([0, 1]),
       "notes.txt": Buffer.from([0, 1])
     });
     const report = f.check();
-    coverage(report, 2, "utf16.proto", "UTF-16 file: save it as UTF-8 to have it checked");
     coverage(report, 2, "binary.yaml", "Binary file: use a UTF-8 text file to have it checked");
     assert.match(report.needsHuman.reasons.find(r => r.startsWith("not read: openapi.json")),
       /^not read: openapi\.json \(Failed to parse OpenAPI document in openapi\.json: [\s\S]+\)$/);
     assert.ok(report.needsHuman.reasons.every(reason => !/source\.js|notes\.txt/.test(reason)));
+  });
+
+  test(mode + " coverage: UTF-16 with a byte-order mark is read", t => {
+    const service = "services:\n  web:\n    image: nginx:1.27\n";
+    for (const encode of [s => Buffer.from("\uFEFF" + s, "utf16le"), s => Buffer.from("\uFEFF" + s, "utf16le").swap16()]) {
+      const f = fixture(t, mode, { "compose.yaml": encode(service), "openapi.yaml": encode(yamlAPI) },
+        { "compose.yaml": encode(service + "    privileged: true\n"), "openapi.yaml": encode(yamlAPI + "# note\n") });
+      assert.deepEqual(f.check().findings.map(x => x.ruleId), ["no-privileged-containers"]);
+    }
+  });
+
+  test(mode + " coverage: a deleted migration blocks by its name, a renamed one by its new file", t => {
+    const file = "migrations/001.sql";
+    const nul = Buffer.from("CREATE TABLE a (id INT);\n-- \0\n");
+    const f = fixture(t, mode, { [file]: nul, "migrations/002.sql": oversized["migrations/001.sql"] }, { [file]: null, "migrations/002.sql": null });
+    const report = f.check(["--max-file-size", "1"]);
+    assert.equal(report.exitCode, 1);
+    assert.deepEqual(report.findings.map(x => [x.source.file, x.ruleId]).sort(),
+      [[file, "sql-no-migration-edited"], ["migrations/002.sql", "sql-no-migration-edited"]]);
+  });
+
+  test(mode + " coverage: a comment in a chart values file with a NUL byte is a notice", t => {
+    const values = chart + "/values.yaml";
+    const bytes = note => Buffer.from("key: before\n# " + note + " \0\n");
+    const f = fixture(t, "folder", { ...chartFiles, [values]: bytes("a") }, { [values]: bytes("b") });
+    assert.equal(f.check().exitCode, 0);
   });
 
   test(mode + " coverage: a Latin-1 comment does not switch the rules off", t => {
